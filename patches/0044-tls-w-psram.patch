@@ -1,0 +1,56 @@
+From accfadd3d2224f9fb99d9e40c95abefdeb4b23aa Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 29 Nov 2026 14:00:18 +0100
+Subject: [PATCH] TLS buffers in PSRAM: Tuya, SolarEdge cloud and the GitHub
+ update no longer use up the internal RAM the web server needs
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EySGZ7zzCqzbQeGccwYzek
+---
+ src/main.cpp | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/src/main.cpp b/src/main.cpp
+index fb6149ed..33ff5e79 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -40,6 +40,24 @@
+ #include <LittleFS.h>
+ #include <TaskScheduler.h>
+ #include <esp_heap_caps.h>
++#include <mbedtls/platform.h>
++
++// TLS buffers (Tuya MQTT, SolarEdge cloud, GitHub update) need ~40 kB each. ESP-IDF
++// puts them into internal RAM, which then ran out and the web server stopped
++// answering. With PSRAM they go there; small blocks and the fallback stay internal.
++static void* fusionTlsCalloc(size_t n, size_t size)
++{
++    if (size && n > SIZE_MAX / size) return nullptr;
++    void* p = nullptr;
++    if (n * size >= 256) p = heap_caps_calloc(n, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++    if (!p) p = heap_caps_calloc(n, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
++    return p;
++}
++
++static void fusionTlsFree(void* p)
++{
++    heap_caps_free(p);
++}
+ 
+ #undef TAG
+ static const char* TAG = "main";
+@@ -48,6 +66,11 @@ void setup()
+ {
+     // Move all dynamic allocations >512byte to psram (if available)
+     heap_caps_malloc_extmem_enable(512);
++#if defined(MBEDTLS_PLATFORM_MEMORY) && !defined(MBEDTLS_PLATFORM_CALLOC_MACRO)
++    if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0) {
++        mbedtls_platform_set_calloc_free(fusionTlsCalloc, fusionTlsFree);
++    }
++#endif
+ 
+     // Initialize serial output
+     Serial.begin(SERIAL_BAUDRATE);
+-- 
+2.43.0
+
