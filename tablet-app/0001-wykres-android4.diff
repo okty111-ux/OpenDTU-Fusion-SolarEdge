@@ -1,0 +1,18 @@
+diff -ruN a/assets/index.html b/assets/index.html
+--- a/assets/index.html	2026-11-29 14:54:25.000000000 +0100
++++ b/assets/index.html	2026-11-29 15:28:12.801881171 +0100
+@@ -205,8 +205,12 @@
+ }
+ 
+ function drawPower() {
+-  var c = $('cv'), g = c.getContext('2d'), W = c.width, Hh = c.height;
+-  g.clearRect(0, 0, W, Hh);
++  // the canvas of Android 4.x does not always clear (old picture stays, shifted):
++  // draw on a brand new canvas every time
++  var old = $('cv'), c = document.createElement('canvas');
++  c.id = 'cv'; c.width = 968; c.height = 172;
++  old.parentNode.replaceChild(c, old);
++  var g = c.getContext('2d'), W = c.width, Hh = c.height;
+   if (!PW || !PW.hoy) return;
+   var hoy = PW.hoy, se = PW.se || [], n = hoy.length, step = PW.step_min || 5;
+   var first = -1, lastI = -1, mx = 0, i;
