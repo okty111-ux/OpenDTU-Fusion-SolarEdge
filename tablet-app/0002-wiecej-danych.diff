@@ -1,0 +1,199 @@
+diff -ruN a/assets/index.html b/assets/index.html
+--- a/assets/index.html	2026-11-29 15:54:45.805780603 +0100
++++ b/assets/index.html	2026-11-29 15:54:45.807416669 +0100
+@@ -7,9 +7,9 @@
+ <style>
+ /* written for the old WebKit of Android 4.2: no flexbox, no grid, absolute layout 1024 x 600 */
+ *{margin:0;padding:0;box-sizing:border-box;-webkit-box-sizing:border-box}
+-html,body{width:1024px;height:600px;overflow:hidden;background:#0b0f17;color:#e8edf5;font-family:Roboto,"Droid Sans",Arial,sans-serif;-webkit-user-select:none}
++html,body{width:1024px;overflow-x:hidden;background:#0b0f17;color:#e8edf5;font-family:Roboto,"Droid Sans",Arial,sans-serif;-webkit-user-select:none}
+ #app{position:absolute;left:0;top:0;width:1024px;height:600px;-webkit-transition:opacity 1s}
+-.night #app{opacity:.55}
++.night #app,.night #more{opacity:.55}
+ .top{position:absolute;left:16px;top:8px;width:992px;height:48px}
+ .brand{position:absolute;left:0;top:6px;font-size:22px;font-weight:bold;color:#f5b041}
+ .brand span{color:#8a96a8;font-weight:normal;font-size:18px;margin-left:10px}
+@@ -42,6 +42,24 @@
+ .legend{position:absolute;right:16px;top:9px;font-size:15px;color:#c9d3e0}
+ .foot{position:absolute;left:16px;top:570px;width:992px;font-size:15px;color:#8a96a8;white-space:nowrap;overflow:hidden}
+ .foot b{color:#c9d3e0;font-weight:normal}
++#more{position:absolute;left:0;top:600px;width:1024px;padding:6px 16px 30px}
++.sec{position:relative;background:#151b26;border-radius:14px;border:1px solid #222b3a;margin-bottom:14px;padding:12px 16px}
++.sec h2{font-size:16px;color:#8a96a8;text-transform:uppercase;letter-spacing:1px;font-weight:normal;margin-bottom:8px}
++.sec h2 span{text-transform:none;letter-spacing:0;color:#6b778a;margin-left:8px}
++table.tb{width:100%;border-collapse:collapse;font-size:18px}
++.tb th{text-align:right;color:#8a96a8;font-weight:normal;font-size:14px;padding:4px 8px;border-bottom:1px solid #222b3a}
++.tb td{text-align:right;padding:6px 8px;border-bottom:1px solid #1b2230;white-space:nowrap}
++.tb th:first-child,.tb td:first-child{text-align:left}
++.tb tr.sub td{font-size:15px;color:#9aa6b8;padding-top:3px;padding-bottom:3px}
++.tb tr.sum td{font-weight:bold;border-bottom:0}
++.mu{color:#6b778a}
++.opt{display:inline-block;width:178px;height:92px;margin:0 8px 8px 0;border-radius:10px;padding:8px 10px;vertical-align:top;background:#1d2533;position:relative}
++.opt .w{font-size:30px;font-weight:bold}
++.opt .w small{font-size:15px;font-weight:normal;margin-left:3px}
++.opt .n{font-size:13px;color:#c9d3e0;white-space:nowrap;overflow:hidden}
++.opt .d{font-size:13px;color:#c9d3e0;position:absolute;left:10px;bottom:7px}
++.opt.old{opacity:.55}
++.more-hint{position:absolute;right:16px;top:568px;font-size:15px;color:#f5b041}
+ #msg{position:absolute;left:262px;top:250px;width:500px;padding:24px;text-align:center;font-size:22px;background:#401d1d;border:1px solid #6e2b2b;border-radius:14px;display:none}
+ </style>
+ </head>
+@@ -72,8 +90,16 @@
+   </div>
+ 
+   <div class="foot" id="foot"></div>
++  <div class="more-hint">▼ przewiń w dół: panele, dni, miesiące</div>
+   <div id="msg"></div>
+ </div>
++<div id="more">
++  <div class="sec"><h2>Hoymiles – stringi i panele<span id="hoyInfo"></span></h2><table class="tb" id="mpptT"></table></div>
++  <div class="sec"><h2>SolarEdge – optymalizatory<span id="seInfo"></span></h2><div id="opts"></div></div>
++  <div class="sec"><h2>Ostatnie dni<span>Hoymiles + SolarEdge</span></h2><canvas id="cvDays" width="960" height="210"></canvas></div>
++  <div class="sec" id="secEn"><h2>Sieć Energa – godzinowo<span id="enInfo"></span></h2><canvas id="cvEn" width="960" height="170"></canvas></div>
++  <div class="sec"><h2>Miesiące</h2><table class="tb" id="monT"></table></div>
++</div>
+ <script>
+ var A = window.Android || null;
+ function cfg(k, d) { try { return A ? A.get(k, d) : (localStorage.getItem(k) || d); } catch (e) { return d; } }
+@@ -197,6 +223,130 @@
+     if (A) A.brightness(night ? 0.06 : -1);
+   }
+   if (!PW || Date.now() - pwAt > 300000) loadPower();
++  try { more(h); } catch (e) {}
++}
++
++function esc(t) { return String(t == null ? '' : t).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
++function newCanvas(id) { // fresh canvas every time (Android 4.x does not clear reliably)
++  var old = $(id), c = document.createElement('canvas');
++  c.id = id; c.width = old.width; c.height = old.height;
++  old.parentNode.replaceChild(c, old);
++  return c;
++}
++function heat(f) {
++  f = Math.max(0, Math.min(1, f || 0));
++  var C = [[30, 41, 59], [29, 78, 216], [14, 165, 233], [250, 204, 21]], x = f * 3, i = Math.min(2, Math.floor(x)), t = x - i, o = [];
++  for (var k = 0; k < 3; k++) o.push(Math.round(C[i][k] + (C[i + 1][k] - C[i][k]) * t));
++  return 'rgb(' + o.join(',') + ')';
++}
++
++var moreKey = '';
++function more(h) {
++  // Hoymiles MPPT inputs and panels
++  var M = h.mppt || [], r = '<tr><th>Wejście</th><th>Napięcie</th><th>Prąd</th><th>Moc</th><th>Dziś</th><th>Łącznie</th></tr>', tp = 0, td = 0;
++  for (var i = 0; i < M.length; i++) {
++    var m = M[i], on = m.reachable, d = '<span class="mu">–</span>';
++    tp += on ? +m.p || 0 : 0; td += +m.yd || 0;
++    r += '<tr><td><b>MPPT ' + m.ch + '</b> <span class="mu">' + esc(m.name || '') + '</span></td><td>' + (on ? num(m.u, 1) + ' V' : d) + '</td><td>' + (on ? num(m.i, 2) + ' A' : d) +
++      '</td><td>' + (on ? wattS(m.p) : d) + '</td><td>' + kwhS((+m.yd || 0) / 1000) + '</td><td>' + kwhS(m.yt) + '</td></tr>';
++    var P = m.panels || [];
++    if (P.length > 1) for (var j = 0; j < P.length; j++) {
++      var e = P[j];
++      r += '<tr class="sub"><td>&nbsp;&nbsp;≈ ' + esc(e.name) + ' <span class="mu">' + e.wp + ' Wp</span></td><td>' + (on ? '≈ ' + num(e.u, 1) + ' V' : d) + '</td><td>' + (on ? num(e.i, 2) + ' A' : d) +
++        '</td><td>' + (on ? '≈ ' + wattS(e.p) : d) + '</td><td>≈ ' + kwhS((+e.yd || 0) / 1000) + '</td><td></td></tr>';
++    }
++  }
++  if (M.length) r += '<tr class="sum"><td>Razem</td><td></td><td></td><td>' + wattS(tp) + '</td><td>' + kwhS(td / 1000) + '</td><td></td></tr>';
++  else r += '<tr><td colspan="6" class="mu">brak danych z Hoymilesa</td></tr>';
++  $('mpptT').innerHTML = r;
++  $('hoyInfo').innerHTML = M.length ? (M[0].reachable ? 'odpowiada' : 'nie odpowiada (noc / brak słońca)') : '';
++
++  // SolarEdge optimizers (cloud)
++  var C = h.se_cloud, o = '';
++  if (C && C.opt && C.opt.length) {
++    var mx = 0, k;
++    for (k = 0; k < C.opt.length; k++) if (!C.opt[k].st && C.opt[k].p > mx) mx = C.opt[k].p;
++    for (k = 0; k < C.opt.length; k++) {
++      var x = C.opt[k], f = x.st || !(x.p > 0) ? 0 : x.p / Math.max(mx, 300), light = f > 0.6;
++      o += '<div class="opt' + (x.st ? ' old' : '') + '" style="background:' + (x.st ? '#1d2533' : heat(f)) + ';color:' + (light ? '#1f1700' : '#fff') + '">' +
++        '<div class="n" style="color:' + (light ? '#3a2e00' : '#c9d3e0') + '">' + esc(x.pm || x.n || x.sn) + '</div>' +
++        '<div class="w">' + (x.p == null || x.st ? '–' : Math.round(x.p)) + '<small>W</small></div>' +
++        '<div class="d" style="color:' + (light ? '#3a2e00' : '#c9d3e0') + '">' + (x.wh != null ? 'dziś ' + num(x.wh / 1000, 2) + ' kWh' : '') + (x.t != null ? ' · ' + Math.round(x.t) + '°C' : '') + '</div></div>';
++    }
++    $('seInfo').innerHTML = (C.name ? esc(C.name) + ' · ' : '') + 'z chmury SolarEdge' + (C.age_s ? ', ' + Math.round(C.age_s / 60) + ' min temu' : '') + (C.peak_kw ? ' · moc szczytowa ' + num(C.peak_kw, 2) + ' kWp' : '');
++  } else {
++    o = '<div class="mu" style="font-size:17px">brak danych optymalizatorów (chmura SolarEdge wyłączona albo jeszcze nie pobrała danych)</div>';
++    $('seInfo').innerHTML = '';
++  }
++  $('opts').innerHTML = o;
++
++  // charts and the month table change slowly: redraw only when the day data changed
++  var key = (h.days ? h.days.length : 0) + '|' + sum(h.today).toFixed(2) + '|' + (h.energa && h.energa.today ? JSON.stringify(h.energa.today.imp) : '');
++  if (key === moreKey) return;
++  moreKey = key;
++  drawDays(h);
++  drawEnerga(h.energa);
++  var Ms = (h.months || []).slice(-12).reverse(), t = '<tr><th>Miesiąc</th><th>Hoymiles</th><th>SolarEdge</th><th>Razem</th><th>Pobór</th><th>Oddane</th></tr>';
++  for (var q = 0; q < Ms.length; q++) {
++    var mm = Ms[q], kk = String(mm.k || '');
++    t += '<tr><td>' + esc(kk.substr(0, 4)) + ' ' + esc(MNAME[+kk.substr(5, 2) - 1] || kk) + '</td><td>' + kwhS(mm.h) + '</td><td>' + kwhS(mm.s) + '</td><td><b>' + kwhS(sum(mm)) + '</b></td><td>' +
++      (mm.i != null ? kwhS(mm.i) : '–') + '</td><td>' + (mm.e != null ? kwhS(mm.e) : '–') + '</td></tr>';
++  }
++  $('monT').innerHTML = Ms.length ? t : '<tr><td class="mu">brak danych</td></tr>';
++}
++var MNAME = ['styczeń', 'luty', 'marzec', 'kwiecień', 'maj', 'czerwiec', 'lipiec', 'sierpień', 'wrzesień', 'październik', 'listopad', 'grudzień'];
++
++function drawDays(h) {
++  var c = newCanvas('cvDays'), g = c.getContext('2d'), W = c.width, Hh = c.height;
++  var D = (h.days || []).slice(-20);
++  if (h.today) D = D.concat([h.today]);
++  if (!D.length) return;
++  var mx = 0, i;
++  for (i = 0; i < D.length; i++) mx = Math.max(mx, sum(D[i]));
++  mx = mx > 0 ? mx * 1.15 : 1;
++  var L0 = 40, B0 = Hh - 24, T0 = 18, bw = (W - L0) / D.length;
++  g.font = '13px sans-serif'; g.strokeStyle = '#222b3a';
++  var st = mx > 40 ? 10 : (mx > 16 ? 5 : 2);
++  for (var v = 0; v <= mx; v += st) {
++    var y = Math.round(B0 - v / mx * (B0 - T0)) + .5;
++    g.beginPath(); g.moveTo(L0, y); g.lineTo(W, y); g.stroke();
++    g.fillStyle = '#6b778a'; g.fillText(String(v), 6, y + 4);
++  }
++  for (i = 0; i < D.length; i++) {
++    var r = D[i], x = L0 + i * bw + 3, w = bw - 6, hh = +r.h || 0, ss = +r.s || 0;
++    var yh = (B0 - T0) * hh / mx, ys = (B0 - T0) * ss / mx;
++    g.fillStyle = '#4aa3ff'; g.fillRect(x, B0 - yh, w, yh);
++    g.fillStyle = '#f5a623'; g.fillRect(x, B0 - yh - ys, w, ys);
++    var k = String(r.k || ''), lab = i === D.length - 1 ? 'dziś' : k.substr(8, 2) + '.' + k.substr(5, 2);
++    g.fillStyle = i === D.length - 1 ? '#f5b041' : '#8a96a8';
++    g.fillText(lab, x + w / 2 - g.measureText(lab).width / 2, Hh - 6);
++    var tot = num(hh + ss, 1);
++    if (bw > 34) { g.fillStyle = '#c9d3e0'; g.fillText(tot, x + w / 2 - g.measureText(tot).width / 2, B0 - yh - ys - 4); }
++  }
++}
++
++function drawEnerga(E) {
++  var sec = $('secEn');
++  if (!E || !E.enabled) { sec.style.display = 'none'; return; }
++  sec.style.display = '';
++  var day = E.today && E.today.imp && E.today.imp.join('') !== '' ? E.today : E.yesterday, lab = day === E.today ? 'dziś' : 'wczoraj';
++  var c = newCanvas('cvEn'), g = c.getContext('2d'), W = c.width, Hh = c.height;
++  if (!day || !day.imp) { $('enInfo').innerHTML = 'brak danych'; return; }
++  var I = day.imp, X = day.exp || [], mx = 0.2, i;
++  for (i = 0; i < 24; i++) mx = Math.max(mx, +I[i] || 0, +X[i] || 0);
++  mx *= 1.15;
++  var L0 = 40, B0 = Hh - 22, T0 = 10, bw = (W - L0) / 24;
++  g.font = '13px sans-serif'; g.fillStyle = '#6b778a'; g.strokeStyle = '#222b3a';
++  g.beginPath(); g.moveTo(L0, B0 + .5); g.lineTo(W, B0 + .5); g.stroke();
++  g.fillText(num(mx / 1.15, 1), 2, T0 + 10); g.fillText('0', 24, B0 + 4);
++  var si = 0, se = 0;
++  for (i = 0; i < 24; i++) {
++    var x = L0 + i * bw, a = I[i], b = X[i];
++    if (a != null) { si += +a; var ya = (B0 - T0) * a / mx; g.fillStyle = '#f85149'; g.fillRect(x + 3, B0 - ya, bw / 2 - 4, ya); }
++    if (b != null) { se += +b; var yb = (B0 - T0) * b / mx; g.fillStyle = '#56d364'; g.fillRect(x + bw / 2, B0 - yb, bw / 2 - 4, yb); }
++    if (i % 2 === 0) { g.fillStyle = '#8a96a8'; g.fillText(pad(i), x + bw / 2 - 8, Hh - 5); }
++  }
++  $('enInfo').innerHTML = lab + ' · <span style="color:#f85149">■</span> pobór ' + num(si, 2) + ' kWh · <span style="color:#56d364">■</span> oddane ' + num(se, 2) + ' kWh';
+ }
+ 
+ function loadPower() {
+@@ -291,6 +441,10 @@
+ $('gear').onclick = settings;
+ // a tap at night lights the screen up for 2 minutes
+ document.body.onclick = function () { if (dimmed) { wakeUntil = Date.now() + 120000; dimmed = null; if (H) render(H); } };
++var touchAt = Date.now();
++document.addEventListener('touchstart', function () { touchAt = Date.now(); }, false);
++document.addEventListener('scroll', function () { touchAt = Date.now(); }, false);
++setInterval(function () { if (window.pageYOffset > 0 && Date.now() - touchAt > 180000) window.scrollTo(0, 0); }, 15000);
+ tick(); load();
+ setInterval(tick, 5000);
+ setInterval(load, POLL);
