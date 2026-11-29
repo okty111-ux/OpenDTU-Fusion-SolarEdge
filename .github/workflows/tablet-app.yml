@@ -1,0 +1,48 @@
+# Builds the tablet app (Android 4.2+) from tablet-app/bundle.tgz.b64 and publishes
+# fusion-tablet.apk in the release "tablet-app" (replaced on every build).
+name: Aplikacja tablet
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['tablet-app/**']
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Budowanie APK
+        run: |
+          set -eux
+          mkdir -p /tmp/app && base64 -d tablet-app/bundle.tgz.b64 | tar -xz -C /tmp/app
+          cd /tmp/app
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          BT="$SDK/build-tools/$(ls "$SDK/build-tools" | sort -V | tail -1)"
+          JAR="$SDK/platforms/$(ls "$SDK/platforms" | sort -V | tail -1)/android.jar"
+          VC=${{ github.run_number }}
+          mkdir -p out/gen out/cls out/dex
+          "$BT/aapt2" compile --dir res -o out/res.zip
+          "$BT/aapt2" link -o out/base.apk -I "$JAR" --manifest AndroidManifest.xml -A assets out/res.zip \
+            --java out/gen --min-sdk-version 17 --target-sdk-version 22 --version-code "$VC" --version-name "1.$VC"
+          javac -source 8 -target 8 -encoding UTF-8 -nowarn -bootclasspath "$JAR" -classpath "$JAR" -d out/cls $(find src out/gen -name '*.java')
+          "$BT/d8" --release --min-api 17 --lib "$JAR" --output out/dex $(find out/cls -name '*.class')
+          cp out/base.apk out/u.apk
+          (cd out/dex && zip -q ../u.apk classes.dex)
+          "$BT/zipalign" -f -p 4 out/u.apk out/a.apk
+          "$BT/apksigner" sign --ks fusion.jks --ks-pass pass:fusiontablet --key-pass pass:fusiontablet \
+            --ks-key-alias fusion --min-sdk-version 17 --out "$GITHUB_WORKSPACE/fusion-tablet.apk" out/a.apk
+          "$BT/apksigner" verify --min-sdk-version 17 -v "$GITHUB_WORKSPACE/fusion-tablet.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fusion-tablet
+          path: fusion-tablet.apk
+      - name: Wydanie tablet-app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete tablet-app -y --cleanup-tag || true
+          gh release create tablet-app fusion-tablet.apk --latest=false \
+            --title "Aplikacja tablet (wersja 1.${{ github.run_number }})" \
+            --notes "Fusion na tablet, Android 4.2 i nowsze. Pobierz fusion-tablet.apk i zainstaluj na tablecie."
