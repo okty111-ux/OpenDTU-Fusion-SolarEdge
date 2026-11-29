@@ -1,5 +1,6 @@
 # Builds the tablet app (Android 4.2+) from tablet-app/bundle.tgz.b64 and publishes
 # fusion-tablet.apk in the release "tablet-app" (replaced on every build).
+# Later changes: tablet-app/NNNN-*.diff (patch -p1 on the unpacked bundle).
 name: Aplikacja tablet
 on:
   workflow_dispatch:
@@ -17,6 +18,7 @@ jobs:
         run: |
           set -eux
           mkdir -p /tmp/app && base64 -d tablet-app/bundle.tgz.b64 | tar -xz -C /tmp/app
+          for p in tablet-app/*.diff; do if [ -e "$p" ]; then patch -p1 -d /tmp/app < "$p"; fi; done
           cd /tmp/app
           SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
           BT="$SDK/build-tools/$(ls "$SDK/build-tools" | sort -V | tail -1)"
