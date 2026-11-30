@@ -1,0 +1,673 @@
+From b30268fc6d584c7f893a42962b4411150a07aef0 Mon Sep 17 00:00:00 2001
+From: Okty <okty111-ux@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 17:54:16 +0100
+Subject: [PATCH] PVOutput.org: Fusion sends production (Hoymiles, SolarEdge or
+ both), energy of the day and home consumption from the SolarEdge meter every
+ 5/10/15 minutes; page /fusion/pvoutput; Tuya pause is counted so several
+ users can hold it
+
+---
+ include/FusionPages.h    | 170 +++++++++++++++++++++++++++
+ include/FusionPvOutput.h |  54 +++++++++
+ include/FusionTuya.h     |  10 +-
+ include/HistoryPage.h    |   2 +-
+ include/WebApi_fusion.h  |   4 +
+ src/FusionPvOutput.cpp   | 240 +++++++++++++++++++++++++++++++++++++++
+ src/WebApi_fusion.cpp    |  47 ++++++++
+ src/main.cpp             |   2 +
+ 8 files changed, 527 insertions(+), 2 deletions(-)
+ create mode 100644 include/FusionPvOutput.h
+ create mode 100644 src/FusionPvOutput.cpp
+
+diff --git a/include/FusionPages.h b/include/FusionPages.h
+index 01d89435..6595d9cd 100644
+--- a/include/FusionPages.h
++++ b/include/FusionPages.h
+@@ -832,6 +832,176 @@ load();setInterval(load,5000);
+ </html>
+ )HTMLPAGE";
+ 
++static const char PVOUTPUT_PAGE_HTML[] PROGMEM = R"HTMLPAGE(<!DOCTYPE html>
++<html lang="pl">
++<head>
++<meta charset="utf-8">
++<meta name="viewport" content="width=device-width,initial-scale=1">
++<title>PVOutput · Fusion</title>
++<style>
++:root{--bg:#f4f6f8;--card:#fff;--tx:#1d2733;--mu:#6b7785;--bd:#e3e7ec;--ok:#1f9d55;--warn:#b7791f;--err:#c53030;--off:#5a6b7d;--acc:#2b6cb0;--in:#fff}
++@media (prefers-color-scheme:dark){:root{--bg:#12161b;--card:#1b2128;--tx:#e6ebf0;--mu:#93a0ae;--bd:#2a323c;--acc:#63a4e8;--in:#12161b}}
++*{box-sizing:border-box}
++body{margin:0;font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--tx)}
++header{display:flex;flex-wrap:wrap;gap:8px 16px;justify-content:space-between;align-items:center;padding:12px 18px;background:var(--card);border-bottom:1px solid var(--bd)}
++header h1{font-size:18px;margin:0}
++nav a{color:var(--mu);text-decoration:none;margin-left:14px;font-size:14px}
++nav a.act{color:var(--acc);font-weight:600}
++nav a:first-child{margin-left:0}
++main{max-width:980px;margin:0 auto;padding:16px}
++section{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:14px 16px;margin-bottom:16px;overflow-x:auto}
++section h3{margin:0 0 4px;font-size:16px}
++section .sub{color:var(--mu);font-size:13px;margin:0 0 12px}
++table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
++th,td{padding:7px 8px;border-bottom:1px solid var(--bd);text-align:right;white-space:nowrap}
++th:first-child,td:first-child{text-align:left}
++th{color:var(--mu);font-weight:500;font-size:13px}
++.mu{color:var(--mu)}
++.pill{display:inline-block;padding:1px 8px;border-radius:99px;font-size:12px;background:var(--bd);color:var(--tx)}
++.pill.ok{background:#1f9d5522;color:var(--ok)}.pill.warn{background:#b7791f22;color:var(--warn)}.pill.err{background:#c5303022;color:var(--err)}
++.form{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px 14px;align-items:end}
++label{display:block;font-size:13px;color:var(--mu);margin-bottom:4px}
++input[type=text],input[type=number],input[type=password],select{width:100%;padding:8px 10px;border:1px solid var(--bd);border-radius:8px;background:var(--in);color:var(--tx);font:inherit}
++input:focus,select:focus{outline:2px solid var(--acc);outline-offset:-1px}
++.chk{display:flex;gap:8px;align-items:center;font-size:14px;color:var(--tx);margin:0;padding:8px 0}
++.hint{font-size:12px;color:var(--mu);margin-top:3px}
++button,.btn{display:inline-block;padding:8px 14px;border:1px solid var(--acc);border-radius:8px;background:var(--acc);color:#fff;font:inherit;font-size:14px;cursor:pointer;text-decoration:none}
++button.sec,.btn.sec{background:transparent;color:var(--acc)}
++button.del{background:transparent;color:var(--err);border-color:var(--err);padding:4px 10px;font-size:13px}
++.actions{display:flex;gap:10px;margin-top:14px;flex-wrap:wrap}
++.result{margin-top:12px;padding:10px 12px;border-radius:8px;border:1px solid var(--bd);font-size:14px}
++.result.ok{border-color:var(--ok);background:#1f9d5512}.result.err{border-color:var(--err);background:#c5303012}
++.box{padding:10px 12px;border-radius:8px;background:var(--bg);font-size:13px;color:var(--mu);margin-top:12px}
++#toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);padding:10px 16px;border-radius:8px;background:#1d2733;color:#fff;font-size:14px;display:none}
++footer{color:var(--mu);font-size:12px;text-align:center;padding:8px 0 24px}
++@media(max-width:640px){main{padding:10px}th,td{padding:6px 5px;font-size:13px}nav a{margin-left:10px}}
++.invblk{margin-bottom:14px}.invh{font-weight:600;margin:6px 0 10px}
++.mpp{border:1px solid var(--bd);border-radius:10px;padding:10px 12px;margin-bottom:10px}
++.mph{display:flex;align-items:center;gap:10px;margin-bottom:8px;flex-wrap:wrap}.mph select{width:auto;margin-left:auto}
++.pan{display:grid;grid-template-columns:70px minmax(120px,2fr) minmax(80px,1fr) minmax(80px,1fr);gap:8px;align-items:end;margin-top:6px}
++.pan .pl{font-size:13px;color:var(--mu);padding-bottom:9px}
++@media(max-width:560px){.pan{grid-template-columns:1fr 1fr}.pan .pl{grid-column:1/-1;padding:4px 0 0}.pan>div:nth-child(2){grid-column:1/-1}}
++.pages{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:4px 14px}
++/* ---------- app shell: left menu ---------- */
++:root{--side:#ffffff;--sideTx:#3b4654;--sideAct:#2b6cb014;--ch:#e58a12;--cs:#2f7fd0}
++@media (prefers-color-scheme:dark){:root{--side:#161b21;--sideTx:#c3ccd6;--sideAct:#63a4e81f;--ch:#f0a23a;--cs:#5aa2ea}}
++.app{display:flex;min-height:100vh}
++@media(min-width:960px){.app{background:linear-gradient(to right,var(--side) 236px,var(--bd) 236px,var(--bd) 237px,transparent 237px)}}
++.side{position:sticky;top:0;height:100vh;width:236px;flex:0 0 236px;background:var(--side);border-right:1px solid var(--bd);display:flex;flex-direction:column;padding:18px 12px;z-index:30}
++.brand{display:flex;align-items:center;gap:10px;padding:2px 8px 18px}
++.brand .mk{width:34px;height:34px;border-radius:10px;background:linear-gradient(135deg,#f0a23a,#2f7fd0);display:grid;place-items:center;color:#fff}
++.brand b{display:block;font-size:16px;line-height:1.1}.brand small{color:var(--mu);font-size:12px}
++.side .grp{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--mu);padding:14px 10px 6px}
++.side a.it{display:flex;align-items:center;gap:11px;padding:9px 10px;margin:1px 0;border-radius:9px;color:var(--sideTx);text-decoration:none;font-size:14.5px}
++.side a.it svg{width:19px;height:19px;flex:0 0 19px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;opacity:.85}
++.side a.it:hover{background:var(--bg)}
++.side a.it.act{background:var(--sideAct);color:var(--acc);font-weight:600}
++.side a.it.act svg{opacity:1}
++.side .foot{margin-top:auto;padding:12px 10px 0;border-top:1px solid var(--bd);font-size:12px;color:var(--mu)}
++.content{flex:1;min-width:0}
++.top{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:12px;padding:10px 18px;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(8px);border-bottom:1px solid var(--bd)}
++.top h1{font-size:17px;margin:0;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
++.top .t{color:var(--mu);font-size:13px;white-space:nowrap}
++.burger{display:none;border:0;background:transparent;color:var(--tx);padding:6px;margin:-6px 0 -6px -6px;border-radius:8px;cursor:pointer}
++.burger svg{width:24px;height:24px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;display:block}
++.scrim{display:none}
++@media(max-width:959px){
++ .side{position:fixed;left:0;top:0;bottom:0;height:auto;transform:translateX(-102%);transition:transform .22s ease;box-shadow:0 10px 40px #0004}
++ .side.open{transform:none}
++ .scrim{display:block;position:fixed;inset:0;background:#0006;opacity:0;pointer-events:none;transition:opacity .2s;z-index:25}
++ .scrim.on{opacity:1;pointer-events:auto}
++ .burger{display:block}
++ .top{padding:10px 14px}
++}
++@media (prefers-reduced-motion:reduce){.side{transition:none}}
++
++.side .foot .cred{display:block;margin-top:8px;padding-top:8px;border-top:1px solid var(--bd);font-size:11.5px;line-height:1.4;opacity:.85}
++.vrow{display:flex;align-items:center;gap:14px;flex-wrap:wrap}.vbig{font-size:34px;font-weight:700;font-variant-numeric:tabular-nums;color:var(--acc)}.vst{margin-left:auto}
++.notes{background:var(--bg);border-radius:10px;padding:12px 14px;font-size:14px;line-height:1.5;max-height:320px;overflow:auto}
++code{font-family:ui-monospace,Consolas,monospace;font-size:.92em;background:var(--bg);padding:1px 5px;border-radius:5px}
++.prog{margin-top:12px}.bar{height:10px;border-radius:99px;background:var(--bd);overflow:hidden;margin-bottom:6px}.bar i{display:block;height:100%;width:0;background:var(--acc);transition:width .4s}
++.kv{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:10px;margin-top:12px}.kv div{background:var(--bg);border-radius:10px;padding:8px 12px;display:flex;flex-direction:column}.kv span{font-size:12px;color:var(--mu)}.kv b{font-variant-numeric:tabular-nums;font-size:15px;overflow-wrap:anywhere}
++.steps{padding-left:20px;line-height:1.55;font-size:14px}.steps li{margin-bottom:8px}
++table.pt{margin:8px 0 4px;font-size:13px}table.pt td,table.pt th{padding:5px 8px}
++@media(max-width:560px){table.pt th:nth-child(3),table.pt td:nth-child(3){display:none}}
++a.it .nb{margin-left:auto;background:var(--warn,#d97706);color:#fff;font-size:11px;font-weight:700;border-radius:99px;padding:1px 7px}
++main a:not(.btn){color:var(--acc)}
++table.pt th,table.pt td{text-align:left;white-space:normal}table.pt td:nth-child(2),table.pt th:nth-child(2){white-space:nowrap}
++@media(max-width:560px){.kv{grid-template-columns:1fr 1fr;gap:8px}.kv div{padding:7px 10px}.vbig{font-size:28px}}
++.tw{overflow-x:auto;-webkit-overflow-scrolling:touch}
++table.ot{width:100%;border-collapse:collapse;font-size:13px;min-width:560px}table.ot th,table.ot td{padding:6px 8px;border-bottom:1px solid var(--bd);text-align:left;vertical-align:top}
++table.ot th.r,table.ot td.r{text-align:right;white-space:nowrap}table.ot th{color:var(--mu);font-weight:500;font-size:12px}
++table.ot tr.grp td{background:var(--bg);font-weight:600;color:var(--mu);font-size:12px}table.ot tr.stale td{opacity:.5}table.ot .mu{font-size:11px;color:var(--mu)}
++</style>
++</head>
++<body>
++<div class="app"><aside class="side" id="side" aria-label="Menu"><div class="brand"><div class="mk"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></div><div><b>Fusion</b><small>Hoymiles + SolarEdge</small></div></div><div class="grp">Instalacja</div><a class="it" href="/history"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/></svg><span>Pulpit</span></a><a class="it" href="/history#wykres"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg><span>Wykresy</span></a><a class="it" href="/history#dachy"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12 12 4l10 8"/><path d="M5 10v10h14V10"/><path d="M8 14h8M8 17h8"/></svg><span>Dachy</span></a><a class="it" href="/history#mppt"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1"/><path d="M3 10h18M9 4v12M15 4v12M12 16v4M8 20h8"/></svg><span>Inwertery i panele</span></a><a class="it" href="/history#tabele"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg><span>Historia</span></a><div class="grp">Urządzenie</div><a class="it" href="/sd"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h7l4 4v13a1 1 0 0 1-1 1H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M10 7v3M13 7v3M16 8v2"/></svg><span>Karta SD</span></a><a class="it" href="/fusion/settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg><span>Ustawienia</span></a><a class="it" href="/fusion/secloud"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura SolarEdge</span></a><a class="it" href="/fusion/energa"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h3M13 16l3-4"/></svg><span>Licznik Energa</span></a><a class="it" href="/fusion/tuya"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura Tuya</span></a><a class="it" href="/fusion/pvoutput"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 14l3-3 3 2 5-6"/><circle cx="18" cy="7" r="1.5"/></svg><span>PVOutput</span></a><a class="it" href="/fusion/update"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 17v3h16v-3"/></svg><span>Aktualizacja z GitHuba</span></a><a class="it" href="/?opendtu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11a7 7 0 0 1 14 0"/><path d="M8.5 11a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="11" r="1"/><path d="M12 12v9"/></svg><span>OpenDTU</span></a><div class="foot">OpenDTU Fusion v2<span id="sideVer"></span><br><span id="sideSt">dane lokalne, bez chmury</span><span class="cred">Przygotował Okty z materiałów dostępnych na GitHub</span></div></aside><div class="scrim" id="scrim"></div><div class="content"><div class="top"><button class="burger" id="burger" aria-label="Otwórz menu" aria-controls="side" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1>PVOutput</h1><div class="t" id="now"></div></div>
++<main>
++<section>
++  <h3>Wysyłanie do PVOutput.org</h3>
++  <div class="vrow"><div class="vst" id="st"><span class="pill">–</span></div><div class="mu" id="stT"></div></div>
++  <div id="err" class="result err" style="display:none"></div>
++  <div class="kv" id="kv"></div>
++</section>
++
++<section>
++  <h3>Ustawienia</h3>
++  <p class="sub">Fusion co kilka minut wysyła moc i energię dnia na darmowy portal PVOutput.org. Wykresy dnia, miesięcy i lat są tam dostępne z każdego miejsca (strona i aplikacje na telefon).</p>
++  <div class="form">
++    <div><label class="chk"><input id="en" type="checkbox"> Wysyłanie włączone</label></div>
++    <div><label for="src">Co wysyłać</label><select id="src"><option value="sum">Hoymiles + SolarEdge (razem)</option><option value="hoy">tylko Hoymiles</option><option value="se">tylko SolarEdge</option></select><div class="hint">„razem” dodaje też zużycie domu, jeśli SolarEdge ma licznik</div></div>
++    <div><label for="key">Klucz API (API Key)</label><input id="key" type="password" maxlength="64" autocomplete="new-password"><div class="hint" id="keyH">zostaw puste, aby nie zmieniać</div></div>
++    <div><label for="sid">Numer instalacji (System Id)</label><input id="sid" type="number" min="1"></div>
++    <div><label for="iv">Wysyłaj co [min]</label><select id="iv"><option value="5">5</option><option value="10">10</option><option value="15">15</option></select><div class="hint">ten sam odstęp ustaw na PVOutput (Status Interval)</div></div>
++  </div>
++  <div class="actions"><button onclick="save()">Zapisz</button><button class="sec" onclick="test()">Wyślij teraz</button></div>
++</section>
++
++<section>
++  <h3>Jak założyć konto</h3>
++  <ol class="steps">
++    <li>Zarejestruj się na <a href="https://pvoutput.org/register.jsp" target="_blank" rel="noopener">pvoutput.org</a> (darmowe).</li>
++    <li>Settings → Registered Systems → Add System: nazwa, moc instalacji, strefa czasowa Europe/Warsaw, <b>Status Interval</b> 5 minut. Zapisz – pojawi się <b>System Id</b>.</li>
++    <li>Settings → API Settings → API Access: <b>Enabled</b>, wygeneruj <b>API Key</b>.</li>
++    <li>Wpisz klucz i System Id wyżej, zaznacz „Wysyłanie włączone” i kliknij Zapisz. Po kilku minutach dane będą na stronie Live/Daily Twojej instalacji.</li>
++  </ol>
++  <div class="box">Wysyłane pola: v1 – energia dziś [Wh], v2 – moc [W], v3/v4 – zużycie domu (z licznikiem SolarEdge), v6 – napięcie sieci. Połączenie jest szyfrowane (HTTPS). Klucz jest zapisany tylko w pamięci Fusion i nie jest pokazywany na stronie.</div>
++</section>
++</main>
++<div id="toast" class="toast"></div>
++<script>
++const $=id=>document.getElementById(id);
++function toast(t,ok=true){const e=$('toast');e.textContent=t;e.style.background=ok?'#1f7a45':'#9b2c2c';e.style.display='block';clearTimeout(e._t);e._t=setTimeout(()=>e.style.display='none',3500);}
++async function get(u){const r=await fetch(u,{cache:'no-store'});if(!r.ok)throw new Error(r.status);return r.json();}
++async function post(u,obj){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'data='+encodeURIComponent(JSON.stringify(obj||{}))});const j=await r.json().catch(()=>({}));if(!r.ok||j.type==='warning'||j.type==='danger')throw new Error(j.message||r.status);return j;}
++const esc=s=>String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
++const tm=t=>t>1600000000?new Date(t*1000).toLocaleTimeString('pl-PL',{hour:'2-digit',minute:'2-digit'}):'–';
++const NAMES={v1:'Energia dziś',v2:'Moc',v3:'Zużycie dziś',v4:'Moc zużycia',v5:'Temperatura',v6:'Napięcie'},UNITS={v1:' Wh',v2:' W',v3:' Wh',v4:' W',v5:' °C',v6:' V'};
++let filled=false;
++function render(p){
++  const s=!p.enabled?['wyłączone','']:(p.busy?['wysyłanie…','']:(p.sent+p.failed==0?['czeka na pierwszą wysyłkę','']:(p.ok?['działa','ok']:['błąd','err'])));
++  $('st').innerHTML=`<span class="pill ${s[1]}">${s[0]}</span>`;$('stT').textContent=p.enabled&&p.sid?'instalacja '+p.sid+', co '+p.interval+' min':'';
++  const e=$('err');if(p.enabled&&!p.ok&&p.error){e.style.display='';e.textContent=p.error;}else e.style.display='none';
++  const q={};String(p.payload||'').split('&').forEach(x=>{const i=x.indexOf('=');if(i>0)q[x.slice(0,i)]=x.slice(i+1);});
++  const rows=[['Wysłane',p.sent],['Nieudane',p.failed],['Ostatnio przyjęte',tm(p.last_ok)],['Ostatnia próba',tm(p.last_try)]];
++  for(const k of ['v2','v1','v4','v3','v6','v5'])if(q[k]!=null)rows.push([NAMES[k],Number(q[k]).toLocaleString('pl-PL')+UNITS[k]]);
++  $('kv').innerHTML=rows.map(([a,b])=>`<div><span>${a}</span><b>${esc(b)}</b></div>`).join('');
++  if(!filled){$('en').checked=p.enabled;$('src').value=p.source;$('sid').value=p.sid||'';$('iv').value=String(p.interval);$('keyH').textContent=p.has_key?'zapisany – zostaw puste, aby nie zmieniać':'wymagany';filled=true;}
++}
++async function load(){try{render(await get('/api/fusion/pvoutput'));}catch(e){}}
++async function save(){const o={enabled:$('en').checked,source:$('src').value,sid:+$('sid').value||0,interval:+$('iv').value};if($('key').value)o.key=$('key').value.trim();
++  if(o.enabled&&!o.sid)return toast('Podaj System Id',false);
++  try{await post('/api/fusion/pvoutput',o);$('key').value='';filled=false;toast('Zapisano');setTimeout(load,800);}catch(e){toast('Błąd: '+e.message,false);}}
++async function test(){try{await post('/api/fusion/pvoutput/test');toast('Wysyłam…');setTimeout(load,4000);setTimeout(load,9000);}catch(e){toast('Błąd: '+e.message,false);}}
++setInterval(()=>{$('now').textContent=new Date().toLocaleTimeString('pl-PL',{hour:'2-digit',minute:'2-digit'})},1000);
++load();setInterval(load,5000);
++</script>
++</div></div>
++<script>(function(){const s=document.getElementById("side"),c=document.getElementById("scrim"),b=document.getElementById("burger");const set=o=>{s.classList.toggle("open",o);c.classList.toggle("on",o);b.setAttribute("aria-expanded",o)};b.onclick=()=>set(!s.classList.contains("open"));c.onclick=()=>set(false);document.addEventListener("keydown",e=>{if(e.key==="Escape")set(false)});const mark=()=>{const p=location.pathname.replace(/\/$/,"")||"/",h=location.hash;let best=null;s.querySelectorAll("a.it").forEach(a=>{a.classList.remove("act");const u=new URL(a.getAttribute("href"),location.href),ap=u.pathname.replace(/\/$/,"")||"/";if(ap===p&&(u.hash===h||(!u.hash&&!best)))best=a;});if(!best)s.querySelectorAll("a.it").forEach(a=>{const ap=new URL(a.getAttribute("href"),location.href).pathname;if(!best&&ap===location.pathname)best=a;});if(best){best.classList.add("act");best.setAttribute("aria-current","page")}};s.querySelectorAll("a.it").forEach(a=>a.addEventListener("click",()=>{set(false);setTimeout(mark,0)}));window.addEventListener("hashchange",mark);mark();fetch("/api/fusion/update",{cache:"no-store"}).then(r=>r.ok?r.json():null).then(u=>{if(!u)return;const a=s.querySelector("a.it[href='/fusion/update']");if(a&&u.available&&u.latest){const n=document.createElement("span");n.className="nb";n.textContent="v"+u.latest.version;a.appendChild(n);}const f=document.getElementById("sideVer");if(f)f.textContent=" · v"+u.version;}).catch(()=>{});})();</script>
++</body>
++</html>
++)HTMLPAGE";
++
+ static const char SECLOUD_PAGE_HTML[] PROGMEM = R"HTMLPAGE(<!DOCTYPE html>
+ <html lang="pl">
+ <head>
+diff --git a/include/FusionPvOutput.h b/include/FusionPvOutput.h
+new file mode 100644
+index 00000000..a523ec3f
+--- /dev/null
++++ b/include/FusionPvOutput.h
+@@ -0,0 +1,54 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * PVOutput.org: production (Hoymiles, SolarEdge or both), energy of the day and,
++ * with the SolarEdge meter, consumption - every 5/10/15 minutes (API "addstatus").
++ * Settings on /fusion/pvoutput, stored in /fusion_pvo.json.
++ */
++#pragma once
++
++#include <Arduino.h>
++#include <ArduinoJson.h>
++#include <TaskSchedulerDeclarations.h>
++#include <mutex>
++
++struct FusionPvoConfig {
++    bool enabled = false;
++    String key;
++    uint32_t sid = 0;
++    uint8_t interval = 5; // minutes: 5, 10, 15
++    String source = "sum"; // sum, hoy, se
++};
++
++class FusionPvOutputClass {
++public:
++    void init(Scheduler& scheduler);
++    FusionPvoConfig getConfig();
++    bool setConfig(const FusionPvoConfig& c, bool keepKey);
++    void toJson(JsonVariant root);
++    void sendNow() { _force = true; }
++
++private:
++    void loop();
++    void load();
++    bool prepare();
++    static void taskEntry(void* arg);
++    void send();
++
++    std::mutex _mutex;
++    FusionPvoConfig _cfg;
++    volatile bool _busy = false;
++    volatile bool _force = false;
++    bool _pending = false;
++    volatile bool _held = false;
++    uint32_t _pendingSince = 0;
++    int _lastSlot = -1;
++    String _body;
++    String _msg;
++    bool _ok = false;
++    time_t _lastTry = 0, _lastOk = 0;
++    uint32_t _sent = 0, _failed = 0;
++    float _lastEnergy = -1;
++    Task _loopTask;
++};
++
++extern FusionPvOutputClass FusionPvOutput;
+diff --git a/include/FusionTuya.h b/include/FusionTuya.h
+index 4a9a08a4..b0e7a572 100644
+--- a/include/FusionTuya.h
++++ b/include/FusionTuya.h
+@@ -10,6 +10,7 @@
+ #include <Arduino.h>
+ #include <ArduinoJson.h>
+ #include <TaskSchedulerDeclarations.h>
++#include <atomic>
+ #include <mutex>
+ 
+ struct FusionTuyaConfig {
+@@ -29,7 +30,13 @@ public:
+     void reportNow() { _forceReport = true; }
+ 
+     // another TLS client needs the memory: close the MQTT/TLS connection until released
+-    void hold(bool on) { _hold = on; }
++    // counted: several users (update, SolarEdge cloud, PVOutput) may hold at the same time
++    void hold(bool on)
++    {
++        if (on) _holdCount++;
++        else if (_holdCount > 0) _holdCount--;
++        _hold = _holdCount > 0;
++    }
+     bool idle() const { return _client == nullptr; }
+ 
+     // called from the MQTT task
+@@ -49,6 +56,7 @@ private:
+     volatile bool _connected = false;
+     volatile bool _forceReport = false;
+     volatile bool _hold = false;
++    std::atomic<int> _holdCount { 0 };
+     bool _wasHeld = false;
+     bool _restart = false;
+     uint32_t _lastTry = 0, _lastReport = 0, _retry = 5000;
+diff --git a/include/HistoryPage.h b/include/HistoryPage.h
+index 6f02c636..a4f44add 100644
+--- a/include/HistoryPage.h
++++ b/include/HistoryPage.h
+@@ -278,7 +278,7 @@ section.chart{overflow:visible}
+ </style>
+ </head>
+ <body>
+-<div class="app"><aside class="side" id="side" aria-label="Menu"><div class="brand"><div class="mk"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></div><div><b>Fusion</b><small>Hoymiles + SolarEdge</small></div></div><div class="grp">Instalacja</div><a class="it" href="/history"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/></svg><span>Pulpit</span></a><a class="it" href="/history#wykres"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg><span>Wykresy</span></a><a class="it" href="/history#dachy"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12 12 4l10 8"/><path d="M5 10v10h14V10"/><path d="M8 14h8M8 17h8"/></svg><span>Dachy</span></a><a class="it" href="/history#mppt"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1"/><path d="M3 10h18M9 4v12M15 4v12M12 16v4M8 20h8"/></svg><span>Inwertery i panele</span></a><a class="it" href="/history#tabele"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg><span>Historia</span></a><div class="grp">Urządzenie</div><a class="it" href="/sd"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h7l4 4v13a1 1 0 0 1-1 1H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M10 7v3M13 7v3M16 8v2"/></svg><span>Karta SD</span></a><a class="it" href="/fusion/settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg><span>Ustawienia</span></a><a class="it" href="/fusion/secloud"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura SolarEdge</span></a><a class="it" href="/fusion/energa"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h3M13 16l3-4"/></svg><span>Licznik Energa</span></a><a class="it" href="/fusion/tuya"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura Tuya</span></a><a class="it" href="/fusion/update"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 17v3h16v-3"/></svg><span>Aktualizacja z GitHuba</span></a><a class="it" href="/?opendtu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11a7 7 0 0 1 14 0"/><path d="M8.5 11a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="11" r="1"/><path d="M12 12v9"/></svg><span>OpenDTU</span></a><div class="foot">OpenDTU Fusion v2<span id="sideVer"></span><br><span id="sideSt">dane lokalne, bez chmury</span><span class="cred">Przygotował Okty z materiałów dostępnych na GitHub</span></div></aside><div class="scrim" id="scrim"></div><div class="content"><div class="top"><button class="burger" id="burger" aria-label="Otwórz menu" aria-controls="side" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1>Mój dom</h1><div class="t" id="now"></div></div>
++<div class="app"><aside class="side" id="side" aria-label="Menu"><div class="brand"><div class="mk"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></div><div><b>Fusion</b><small>Hoymiles + SolarEdge</small></div></div><div class="grp">Instalacja</div><a class="it" href="/history"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/></svg><span>Pulpit</span></a><a class="it" href="/history#wykres"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg><span>Wykresy</span></a><a class="it" href="/history#dachy"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12 12 4l10 8"/><path d="M5 10v10h14V10"/><path d="M8 14h8M8 17h8"/></svg><span>Dachy</span></a><a class="it" href="/history#mppt"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1"/><path d="M3 10h18M9 4v12M15 4v12M12 16v4M8 20h8"/></svg><span>Inwertery i panele</span></a><a class="it" href="/history#tabele"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg><span>Historia</span></a><div class="grp">Urządzenie</div><a class="it" href="/sd"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h7l4 4v13a1 1 0 0 1-1 1H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M10 7v3M13 7v3M16 8v2"/></svg><span>Karta SD</span></a><a class="it" href="/fusion/settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg><span>Ustawienia</span></a><a class="it" href="/fusion/secloud"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura SolarEdge</span></a><a class="it" href="/fusion/energa"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h3M13 16l3-4"/></svg><span>Licznik Energa</span></a><a class="it" href="/fusion/tuya"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura Tuya</span></a><a class="it" href="/fusion/pvoutput"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 14l3-3 3 2 5-6"/><circle cx="18" cy="7" r="1.5"/></svg><span>PVOutput</span></a><a class="it" href="/fusion/update"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 17v3h16v-3"/></svg><span>Aktualizacja z GitHuba</span></a><a class="it" href="/?opendtu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11a7 7 0 0 1 14 0"/><path d="M8.5 11a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="11" r="1"/><path d="M12 12v9"/></svg><span>OpenDTU</span></a><div class="foot">OpenDTU Fusion v2<span id="sideVer"></span><br><span id="sideSt">dane lokalne, bez chmury</span><span class="cred">Przygotował Okty z materiałów dostępnych na GitHub</span></div></aside><div class="scrim" id="scrim"></div><div class="content"><div class="top"><button class="burger" id="burger" aria-label="Otwórz menu" aria-controls="side" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1>Mój dom</h1><div class="t" id="now"></div></div>
+ <main class="dash">
+   <div class="hero night" id="hero">
+     <svg class="scene" viewBox="0 0 800 260" preserveAspectRatio="xMinYMax slice" aria-hidden="true">
+diff --git a/include/WebApi_fusion.h b/include/WebApi_fusion.h
+index ec3e9915..4e37439d 100644
+--- a/include/WebApi_fusion.h
++++ b/include/WebApi_fusion.h
+@@ -18,6 +18,10 @@ private:
+     void onTuyaGet(AsyncWebServerRequest* request);
+     void onTuyaPost(AsyncWebServerRequest* request);
+     void onTuyaTest(AsyncWebServerRequest* request);
++    void onPvoPage(AsyncWebServerRequest* request);
++    void onPvoGet(AsyncWebServerRequest* request);
++    void onPvoPost(AsyncWebServerRequest* request);
++    void onPvoTest(AsyncWebServerRequest* request);
+     void onSeCloudPage(AsyncWebServerRequest* request);
+     void onSeCloudGet(AsyncWebServerRequest* request);
+     void onSeCloudPost(AsyncWebServerRequest* request);
+diff --git a/src/FusionPvOutput.cpp b/src/FusionPvOutput.cpp
+new file mode 100644
+index 00000000..1256b8ca
+--- /dev/null
++++ b/src/FusionPvOutput.cpp
+@@ -0,0 +1,240 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include "FusionPvOutput.h"
++#include "Datastore.h"
++#include "EnergyHistory.h"
++#include "FusionTuya.h"
++#include "SolarEdge.h"
++#include <LittleFS.h>
++#include <esp_heap_caps.h>
++#include <esp_http_client.h>
++#include <esp_log.h>
++
++extern "C" esp_err_t esp_crt_bundle_attach(void* conf);
++
++#undef TAG
++static const char* TAG = "pvoutput";
++
++FusionPvOutputClass FusionPvOutput;
++
++#define PVO_FILE "/fusion_pvo.json"
++#define PVO_URL "https://pvoutput.org/service/r2/addstatus.jsp"
++
++void FusionPvOutputClass::load()
++{
++    File f = LittleFS.open(PVO_FILE, "r");
++    if (!f) return;
++    JsonDocument d;
++    if (deserializeJson(d, f) == DeserializationError::Ok) {
++        _cfg.enabled = d["enabled"] | false;
++        _cfg.key = d["key"] | "";
++        _cfg.sid = d["sid"] | 0;
++        _cfg.interval = d["interval"] | 5;
++        _cfg.source = d["source"] | "sum";
++    }
++    f.close();
++}
++
++void FusionPvOutputClass::init(Scheduler& scheduler)
++{
++    load();
++    scheduler.addTask(_loopTask);
++    _loopTask.setCallback(std::bind(&FusionPvOutputClass::loop, this));
++    _loopTask.setIterations(TASK_FOREVER);
++    _loopTask.setInterval(TASK_SECOND);
++    _loopTask.enable();
++}
++
++FusionPvoConfig FusionPvOutputClass::getConfig()
++{
++    std::lock_guard<std::mutex> l(_mutex);
++    return _cfg;
++}
++
++bool FusionPvOutputClass::setConfig(const FusionPvoConfig& in, bool keepKey)
++{
++    FusionPvoConfig c = in;
++    c.key.trim();
++    if (keepKey) c.key = getConfig().key;
++    if (c.key.length() > 64) return false;
++    if (!(c.interval == 5 || c.interval == 10 || c.interval == 15)) return false;
++    if (!(c.source == "sum" || c.source == "hoy" || c.source == "se")) return false;
++    {
++        std::lock_guard<std::mutex> l(_mutex);
++        _cfg = c;
++        _lastSlot = -1;
++    }
++    File f = LittleFS.open(PVO_FILE, "w");
++    if (!f) return false;
++    JsonDocument d;
++    d["enabled"] = c.enabled;
++    d["key"] = c.key;
++    d["sid"] = c.sid;
++    d["interval"] = c.interval;
++    d["source"] = c.source;
++    const bool ok = serializeJson(d, f) > 0;
++    f.close();
++    return ok;
++}
++
++// builds the status for this moment; false = nothing worth sending
++bool FusionPvOutputClass::prepare()
++{
++    const FusionPvoConfig c = getConfig();
++    time_t now = time(nullptr);
++    struct tm t;
++    localtime_r(&now, &t);
++
++    const SolarEdgeData se = SolarEdge.getData();
++    const float hoyW = Datastore.getIsAtLeastOneReachable() ? Datastore.getTotalAcPowerEnabled() : 0;
++    const float seW = se.valid ? se.acPower : 0;
++    const bool useHoy = c.source != "se", useSe = c.source != "hoy";
++    const float pvW = (useHoy ? hoyW : 0) + (useSe ? seW : 0);
++
++    const EnergySummary s = EnergyHistory.getSummary();
++    float energyWh = -1;
++    if (s.valid) energyWh = ((useHoy ? max(0.0f, s.today.hoy) : 0) + (useSe ? max(0.0f, s.today.se) : 0)) * 1000.0f;
++
++    // consumption needs the SolarEdge meter and the whole production
++    const bool meter = c.source == "sum" && se.valid && se.meterValid;
++    // night without the meter: power 0 and the energy does not change - nothing new
++    if (!_force && pvW < 1 && !meter && energyWh == _lastEnergy) return false;
++    _lastEnergy = energyWh;
++
++    char b[256];
++    int n = snprintf(b, sizeof(b), "d=%04d%02d%02d&t=%02d:%02d&v2=%ld", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour,
++        t.tm_min, lroundf(pvW));
++    if (energyWh >= 0) n += snprintf(b + n, sizeof(b) - n, "&v1=%ld", lroundf(energyWh));
++    if (meter) {
++        n += snprintf(b + n, sizeof(b) - n, "&v4=%ld", lroundf(max(0.0f, pvW - se.meterPower)));
++        if (s.valid && s.today.exp >= 0 && s.today.imp >= 0 && energyWh >= 0) {
++            const float cons = energyWh + (s.today.imp - s.today.exp) * 1000.0f;
++            if (cons >= 0) n += snprintf(b + n, sizeof(b) - n, "&v3=%ld", lroundf(cons));
++        }
++    }
++    if (useSe && se.valid && se.acVoltageAN > 100) n += snprintf(b + n, sizeof(b) - n, "&v6=%.1f", se.acVoltageAN);
++    if (useSe && !useHoy && se.valid && se.heatsinkTemp > -40) n += snprintf(b + n, sizeof(b) - n, "&v5=%.1f", se.heatsinkTemp);
++
++    std::lock_guard<std::mutex> l(_mutex);
++    _body = b;
++    return true;
++}
++
++void FusionPvOutputClass::loop()
++{
++    const FusionPvoConfig c = getConfig();
++    if (_pending) {
++        // Tuya closes its TLS connection first (not enough memory for two)
++        if (_held && !FusionTuya.idle() && millis() - _pendingSince < 10000) return;
++        _pending = false;
++        if (xTaskCreatePinnedToCore(taskEntry, "fusion_pvo", 6144, this, 1, nullptr, 0) != pdPASS) {
++            if (_held) FusionTuya.hold(false);
++            _held = false;
++            _busy = false;
++            std::lock_guard<std::mutex> l(_mutex);
++            _ok = false;
++            _msg = "brak pamięci na zadanie";
++        }
++        return;
++    }
++    if (!c.enabled || c.key.isEmpty() || c.sid == 0 || _busy) return;
++    time_t now = time(nullptr);
++    if (now < 1700000000) return; // no time yet
++    struct tm t;
++    localtime_r(&now, &t);
++    const int slot = (t.tm_hour * 60 + t.tm_min) / c.interval;
++    if (!_force && (slot == _lastSlot || t.tm_min % c.interval != 0 || t.tm_sec < 20)) return;
++    _lastSlot = slot;
++    const bool go = prepare();
++    _force = false;
++    if (!go) return;
++    _busy = true;
++    // Tuya pauses only when the internal RAM is short (TLS buffers are in PSRAM since 0044)
++    _held = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 60 * 1024;
++    if (_held) FusionTuya.hold(true);
++    _pendingSince = millis();
++    _pending = true;
++}
++
++void FusionPvOutputClass::taskEntry(void* arg)
++{
++    auto* self = static_cast<FusionPvOutputClass*>(arg);
++    self->send();
++    if (self->_held) FusionTuya.hold(false);
++    self->_held = false;
++    self->_busy = false;
++    vTaskDelete(nullptr);
++}
++
++void FusionPvOutputClass::send()
++{
++    String body;
++    FusionPvoConfig c = getConfig();
++    {
++        std::lock_guard<std::mutex> l(_mutex);
++        body = _body;
++    }
++    char sid[12];
++    snprintf(sid, sizeof(sid), "%lu", (unsigned long)c.sid);
++
++    esp_http_client_config_t cfg = {};
++    cfg.url = PVO_URL;
++    cfg.crt_bundle_attach = esp_crt_bundle_attach;
++    cfg.timeout_ms = 15000;
++    cfg.method = HTTP_METHOD_POST;
++    cfg.user_agent = "OpenDTU-Fusion";
++    esp_http_client_handle_t h = esp_http_client_init(&cfg);
++    int status = -1;
++    String answer;
++    if (h) {
++        esp_http_client_set_header(h, "X-Pvoutput-Apikey", c.key.c_str());
++        esp_http_client_set_header(h, "X-Pvoutput-SystemId", sid);
++        esp_http_client_set_header(h, "Content-Type", "application/x-www-form-urlencoded");
++        if (esp_http_client_open(h, body.length()) == ESP_OK) {
++            esp_http_client_write(h, body.c_str(), body.length());
++            esp_http_client_fetch_headers(h);
++            status = esp_http_client_get_status_code(h);
++            char buf[160];
++            const int n = esp_http_client_read(h, buf, sizeof(buf) - 1);
++            if (n > 0) {
++                buf[n] = 0;
++                answer = buf;
++                answer.trim();
++            }
++        }
++        esp_http_client_close(h);
++        esp_http_client_cleanup(h);
++    }
++    std::lock_guard<std::mutex> l(_mutex);
++    time(&_lastTry);
++    _ok = status == 200;
++    if (_ok) {
++        _sent++;
++        _lastOk = _lastTry;
++        _msg = "";
++    } else {
++        _failed++;
++        if (status < 0) _msg = "brak połączenia z pvoutput.org";
++        else if (status == 401) _msg = "zły klucz API lub numer instalacji";
++        else _msg = "błąd " + String(status);
++        if (answer.length()) _msg += ": " + answer;
++    }
++    ESP_LOGI(TAG, "status %d %s", status, answer.c_str());
++}
++
++void FusionPvOutputClass::toJson(JsonVariant root)
++{
++    std::lock_guard<std::mutex> l(_mutex);
++    root["enabled"] = _cfg.enabled;
++    root["has_key"] = _cfg.key.length() > 0;
++    root["sid"] = _cfg.sid;
++    root["interval"] = _cfg.interval;
++    root["source"] = _cfg.source;
++    root["busy"] = (bool)_busy;
++    root["ok"] = _ok;
++    root["error"] = _msg;
++    root["last_try"] = (uint32_t)_lastTry;
++    root["last_ok"] = (uint32_t)_lastOk;
++    root["sent"] = _sent;
++    root["failed"] = _failed;
++    root["payload"] = _body;
++}
+diff --git a/src/WebApi_fusion.cpp b/src/WebApi_fusion.cpp
+index 563cd310..662108a3 100644
+--- a/src/WebApi_fusion.cpp
++++ b/src/WebApi_fusion.cpp
+@@ -9,6 +9,10 @@
+  *   GET  /api/fusion/tuya             config + status, never the secret (admin)
+  *   POST /api/fusion/tuya             data={"enabled":true,"region":"eu","device_id":"..","secret":"..","interval":60} (admin)
+  *   POST /api/fusion/tuya/test        send a report now (admin)
++ *   GET  /fusion/pvoutput             PVOutput.org page (admin)
++ *   GET  /api/fusion/pvoutput         config (never the key) + status (admin)
++ *   POST /api/fusion/pvoutput         data={"enabled":true,"key":"..","sid":123,"interval":5,"source":"sum"} (admin)
++ *   POST /api/fusion/pvoutput/test    send a status now (admin)
+  *   GET  /fusion/secloud              SolarEdge cloud page (admin)
+  *   GET  /api/fusion/secloud          config (never the password) + status + optimizer data (admin)
+  *   POST /api/fusion/secloud          data={"enabled":true,"site":"123","user":"a@b","password":"..","interval":15} (admin)
+@@ -24,6 +28,7 @@
+ #include "WebApi_fusion.h"
+ #include "FusionPages.h"
+ #include "FusionTuya.h"
++#include "FusionPvOutput.h"
+ #include "FusionUpdate.h"
+ #include "SolarEdgeCloud.h"
+ #include "EnergaMeter.h"
+@@ -45,6 +50,10 @@ void WebApiFusionClass::init(AsyncWebServer& server, Scheduler&)
+     server.on("/api/fusion/tuya/test", HTTP_POST, BIND(onTuyaTest));
+     server.on("/api/fusion/tuya", HTTP_GET, BIND(onTuyaGet));
+     server.on("/api/fusion/tuya", HTTP_POST, BIND(onTuyaPost));
++    server.on("/fusion/pvoutput", HTTP_GET, BIND(onPvoPage));
++    server.on("/api/fusion/pvoutput/test", HTTP_POST, BIND(onPvoTest));
++    server.on("/api/fusion/pvoutput", HTTP_GET, BIND(onPvoGet));
++    server.on("/api/fusion/pvoutput", HTTP_POST, BIND(onPvoPost));
+     server.on("/fusion/secloud", HTTP_GET, BIND(onSeCloudPage));
+     server.on("/api/fusion/secloud/refresh", HTTP_POST, BIND(onSeCloudRefresh));
+     server.on("/api/fusion/secloud/map", HTTP_POST, BIND(onSeCloudMap));
+@@ -145,6 +154,44 @@ void WebApiFusionClass::onTuyaTest(AsyncWebServerRequest* request)
+     reply(request, new AsyncJsonResponse(), true, "Queued", "");
+ }
+ 
++void WebApiFusionClass::onPvoPage(AsyncWebServerRequest* request)
++{
++    if (!WebApi.checkCredentials(request)) return;
++    request->send(200, "text/html; charset=utf-8", PVOUTPUT_PAGE_HTML);
++}
++
++void WebApiFusionClass::onPvoGet(AsyncWebServerRequest* request)
++{
++    if (!WebApi.checkCredentials(request)) return;
++    AsyncJsonResponse* response = new AsyncJsonResponse();
++    FusionPvOutput.toJson(response->getRoot());
++    WebApi.sendJsonResponse(request, response, __FUNCTION__, __LINE__);
++}
++
++void WebApiFusionClass::onPvoPost(AsyncWebServerRequest* request)
++{
++    if (!WebApi.checkCredentials(request)) return;
++    AsyncJsonResponse* response = new AsyncJsonResponse();
++    JsonDocument root;
++    if (!WebApi.parseRequestData(request, response, root)) return;
++    FusionPvoConfig c = FusionPvOutput.getConfig();
++    c.enabled = root["enabled"] | c.enabled;
++    const String key = root["key"] | "";
++    const bool keep = key.isEmpty();
++    if (!keep) c.key = key;
++    c.sid = root["sid"] | c.sid;
++    c.interval = root["interval"] | (int)c.interval;
++    if (root["source"].is<const char*>()) c.source = root["source"].as<String>();
++    reply(request, response, FusionPvOutput.setConfig(c, keep), "Settings saved!", "Invalid settings");
++}
++
++void WebApiFusionClass::onPvoTest(AsyncWebServerRequest* request)
++{
++    if (!WebApi.checkCredentials(request)) return;
++    FusionPvOutput.sendNow();
++    reply(request, new AsyncJsonResponse(), true, "Queued", "");
++}
++
+ void WebApiFusionClass::onSeCloudPage(AsyncWebServerRequest* request)
+ {
+     if (!WebApi.checkCredentials(request)) return;
+diff --git a/src/main.cpp b/src/main.cpp
+index 33ff5e79..05dd70f3 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -12,6 +12,7 @@
+ #include "I18n.h"
+ #include "FusionLang.h"
+ #include "FusionTuya.h"
++#include "FusionPvOutput.h"
+ #include "FusionUpdate.h"
+ #include "InverterSettings.h"
+ #include "Led_Single.h"
+@@ -179,6 +180,7 @@ void setup()
+     FusionDisplay.init(scheduler);
+     FusionUpdate.init(scheduler);
+     FusionTuya.init(scheduler);
++    FusionPvOutput.init(scheduler);
+     SolarEdgeCloud.init();
+     EnergaMeter.init();
+ 
+-- 
+2.43.0
+
