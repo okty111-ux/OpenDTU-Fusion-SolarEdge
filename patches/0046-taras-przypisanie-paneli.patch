@@ -1,0 +1,82 @@
+From 54a348598bea721f32600f33be1c9e619f320db9 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 30 Nov 2026 14:05:10 +0100
+Subject: [PATCH] Dashboard: assign the Hoymiles terrace panels (MPPT input and
+ panel) to their places on the terrace picture, saved in the dashboard
+ settings like the SolarEdge roof layout
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EySGZ7zzCqzbQeGccwYzek
+---
+ include/HistoryPage.h | 34 +++++++++++++++++++++++++++++-----
+ 1 file changed, 29 insertions(+), 5 deletions(-)
+
+diff --git a/include/HistoryPage.h b/include/HistoryPage.h
+index 09e7a19f..6f02c636 100644
+--- a/include/HistoryPage.h
++++ b/include/HistoryPage.h
+@@ -499,10 +499,21 @@ function seData(C,L,order){if(!(C&&C.opt&&C.opt.length))return [];
+     return {sn,slot:k,n:o.n+(o.s?' · string '+o.s:''),w:est||C.valid?pw:null,wp,u:est?null:o.u,i:est?null:o.i,wh:o.wh,t:o.t,pm:o.pm,off:!C.valid&&!est,
+       src:est?'SolarEdge – szacunek: moc instalacji podzielona wg dzisiejszej energii panelu (dane optymalizatora z chmury są opóźnione)':'SolarEdge (optymalizator, chmura)',lab:ED.on&&order===ED.order?String(o.n||'?').split('.').slice(-2).join('.'):null};});
+ }
++// Hoymiles (terrace) panels: every MPPT input with its panels, key "<mppt>.<panel>"; the saved
++// assignment (dashboard prefs "tmap": key per place on the terrace picture) puts them where they lie
++let TED={on:false,order:[]},PREFQ=false;
++function hmData(M){const out=[];M.forEach(m=>{const ps=(m.panels||[]).length?m.panels:[{name:'MPPT '+m.ch,wp:0,p:m.p,u:m.u,i:m.i,yd:m.yd}];
++    ps.forEach((e,j)=>out.push({key:m.ch+'.'+(j+1),n:'MPPT '+m.ch+(ps.length>1?' · panel '+(j+1):'')+(e.name?' – '+e.name:''),w:m.reachable?e.p:null,wp:e.wp,u:m.reachable?e.u:null,i:m.reachable?e.i:null,wh:e.yd,off:!m.reachable,src:'Hoymiles (szacunek z MPPT)'}));});
++  return out;}
++function hmOrder(list){const keys=list.map(x=>x.key),used=new Set(),out=new Array(keys.length).fill(null);
++  ((FC.pref&&FC.pref.tmap)||[]).forEach((k,i)=>{if(i<out.length&&k&&keys.includes(k)&&!used.has(k)){out[i]=k;used.add(k);}});
++  const rest=keys.filter(k=>!used.has(k));return out.map(v=>v||rest.shift());}
++function hmPlaced(M){const all=hmData(M),order=TED.on?TED.order:hmOrder(all);
++  return order.map((key,k)=>Object.assign({},all.find(x=>x.key===key)||{},{slot:k,lab:TED.on?'M'+key:null}));}
+ function roofs(h){LASTH=h;
++  if(!FC.pref&&!PREFQ){PREFQ=true;fetch('/api/fusion/prefs').then(r=>r.ok?r.json():{}).catch(()=>({})).then(j=>{if(!FC.pref)FC.pref=j||{};if(LASTH){roofs(LASTH);scene(LASTH);}});}
+   const M=h.mppt||[],C=h.se_cloud,L=h.live||{},R=[];
+-  let hm=[];M.forEach(m=>{const ps=(m.panels||[]).length?m.panels:[{name:'MPPT '+m.ch,wp:0,p:m.p,u:m.u,i:m.i,yd:m.yd}];
+-    ps.forEach((e,j)=>hm.push({n:'MPPT '+m.ch+(ps.length>1?' · panel '+(j+1):'')+' – '+e.name,w:m.reachable?e.p:null,wp:e.wp,u:m.reachable?e.u:null,i:m.reachable?e.i:null,wh:e.yd,off:!m.reachable,src:'Hoymiles (szacunek z MPPT)'}));});
++  const hm=hmPlaced(M);
+   SEC=C;const se=seData(C,L,ED.on?ED.order:null);
+   const head=(t,n,v,col)=>`<div class="rhd"><b>${t}</b><span class="mu">${n?n+' '+(n==1?'panel':(n%10>=2&&n%10<=4&&(n%100<10||n%100>=20)?'panele':'paneli')):''}</span><span class="rw" style="color:${col}">${v}</span></div>`;
+   R.push(`<div class="roof">${head('Dach · SolarEdge',se.length,L.se_valid?w(L.se_w):'–','#3b82f6')}${roofSvg(se)}${se.length?
+@@ -510,13 +521,26 @@ function roofs(h){LASTH=h;
+           :`<div class="redit"><button class="btn sec" id="edStart">Przypisz panele</button><span class="mu">ustaw, który optymalizator leży w którym miejscu dachu</span></div>`)
+     :'<div class="mu" style="font-size:12px">Panele z mocą pojawią się po uruchomieniu chmury SolarEdge (menu Chmura SolarEdge).</div>'}</div>`);
+   if(hm.length){const rows=M.every(m=>(m.panels||[]).length===2)?2:(hm.length<=5?1:2);
+-    R.push(`<div class="roof">${head('Taras · Hoymiles',hm.length,L.hoy_reachable?w(L.hoy_w):'–','#f59e0b')}${terraceSvg(hm,rows)}</div>`);}
++    R.push(`<div class="roof">${head('Taras · Hoymiles',hm.length,L.hoy_reachable?w(L.hoy_w):'–','#f59e0b')}${terraceSvg(hm,rows)}${
++      TED.on?`<div class="redit"><span>Tryb przypisywania: dotknij panel na rysunku i wybierz, które wejście MPPT i który panel to jest.</span><button class="btn" id="tdSave">Zapisz układ</button><button class="btn sec" id="tdCancel">Anuluj</button></div>`
++            :`<div class="redit"><button class="btn sec" id="tdStart">Przypisz panele</button><span class="mu">ustaw, który panel ze stringów Hoymilesa leży w którym miejscu tarasu</span></div>`}</div>`);}
+   $('rNote').textContent=C&&C.opt&&C.opt.length?(C.valid?' · SolarEdge z chmury, '+(C.age_s<120?'przed chwilą':'sprzed '+Math.round(C.age_s/60)+' min'):' · SolarEdge: brak danych z chmury'):'';
+   $('dachy').style.display='';$('roofs').innerHTML=R.join('');
+-  if($('edStart'))$('edStart').onclick=()=>{ED={on:true,order:seOrder(SEC)};roofs(LASTH);$('rDet').textContent='Dotknij panel na dachu.';};
++  if($('edStart'))$('edStart').onclick=()=>{TED={on:false,order:[]};ED={on:true,order:seOrder(SEC)};roofs(LASTH);$('rDet').textContent='Dotknij panel na dachu.';};
+   if($('edCancel'))$('edCancel').onclick=()=>{ED={on:false,order:[]};roofs(LASTH);$('rDet').textContent='';};
+   if($('edSave'))$('edSave').onclick=async()=>{try{const r=await fetch('/api/fusion/secloud/map',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'data='+encodeURIComponent(JSON.stringify({map:ED.order}))});
+       if(!r.ok)throw new Error(r.status==401?'zaloguj się jako admin':r.status);SEC.map=ED.order.slice();ED={on:false,order:[]};roofs(LASTH);$('rDet').textContent='Układ paneli zapisany.';}catch(e){$('rDet').textContent='Nie zapisano: '+e.message;}};
++  if($('tdStart'))$('tdStart').onclick=()=>{ED={on:false,order:[]};TED={on:true,order:hmOrder(hmData(LASTH.mppt||[]))};roofs(LASTH);$('rDet').textContent='Dotknij panel na tarasie.';};
++  if($('tdCancel'))$('tdCancel').onclick=()=>{TED={on:false,order:[]};roofs(LASTH);$('rDet').textContent='';};
++  if($('tdSave'))$('tdSave').onclick=async()=>{const pref=Object.assign({},FC.pref||{},{tmap:TED.order.slice()});
++    try{const r=await fetch('/api/fusion/prefs',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'data='+encodeURIComponent(JSON.stringify(pref))});
++      if(!r.ok)throw new Error(r.status==401?'zaloguj się jako admin':r.status);FC.pref=pref;TED={on:false,order:[]};roofs(LASTH);scene(LASTH);$('rDet').textContent='Układ paneli tarasu zapisany.';}catch(e){$('rDet').textContent='Nie zapisano: '+e.message;}};
++  if(TED.on){const all=hmData(LASTH.mppt||[]);$('roofs').querySelectorAll('.sp[data-k^="h"]').forEach(b=>b.onclick=()=>{const x=RP[b.dataset.k];if(!x)return;
++      $('roofs').querySelectorAll('.sp.sel').forEach(e=>e.classList.remove('sel'));b.classList.add('sel');
++      $('rDet').innerHTML=`Miejsce <b>${x.slot+1}</b> na tarasie: <select id="tdSel">${all.map(o=>`<option value="${esc(o.key)}"${o.key===x.key?' selected':''}>${esc(o.n)}</option>`).join('')}</select>`;
++      $('tdSel').onchange=e=>{const key=e.target.value,j=TED.order.indexOf(key);if(j>=0)TED.order[j]=TED.order[x.slot];TED.order[x.slot]=key;roofs(LASTH);
++        $('rDet').innerHTML=`Miejsce <b>${x.slot+1}</b>: ${esc((all.find(o=>o.key===key)||{}).n||key)}. Dotknij kolejny panel albo zapisz układ.`;};});
++    return;}
+   if(ED.on){$('roofs').querySelectorAll('.sp[data-k^="s"]').forEach(b=>b.onclick=()=>{const x=RP[b.dataset.k];if(!x)return;
+       $('roofs').querySelectorAll('.sp.sel').forEach(e=>e.classList.remove('sel'));b.classList.add('sel');
+       $('rDet').innerHTML=`Miejsce <b>${x.slot+1}</b> na dachu: <select id="edSel">${SEC.opt.map(o=>`<option value="${esc(o.sn)}"${o.sn===x.sn?' selected':''}>${esc(o.n)}${o.s?' · string '+esc(o.s):''} (${esc(o.sn)})</option>`).join('')}</select>`;
+@@ -548,7 +572,7 @@ function scene(h){ // the house seen slightly from above and from the garden
+   const L=h.live||{},C=h.se_cloud,M=h.mppt||[];
+   const se=seData(C,L,null);
+   const seN=se.length||11;
+-  let hm=[];M.forEach(m=>{const ps=(m.panels||[]).length?m.panels:[{p:m.p,wp:0}];ps.forEach(e=>hm.push({w:m.reachable?e.p:null,wp:e.wp}));});
++  const hm=hmPlaced(M).map(x=>({w:x.w,wp:x.wp}));
+   const hmN=hm.length||8,fmt=v=>v==null?'–':w(v);
+   const T=(x,y)=>[20+(x-40),10+(y-40)*0.42],TP=pts=>pts.map(([x,y])=>T(x,y).map(v=>v.toFixed(1)).join(',')).join(' ');
+   const panel=(cx,cy,w2,h2,x,own)=>{const q=[[cx-w2/2,cy-h2/2],[cx+w2/2,cy-h2/2],[cx+w2/2,cy+h2/2],[cx-w2/2,cy+h2/2]],c=T(cx,cy);
+-- 
+2.43.0
+
