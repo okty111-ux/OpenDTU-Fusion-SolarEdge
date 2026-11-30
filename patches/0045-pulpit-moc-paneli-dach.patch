@@ -1,0 +1,72 @@
+From 07421eaf36615adfc3f727c870aea459b6808433 Mon Sep 17 00:00:00 2001
+From: Okty <okty@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 10:04:17 +0100
+Subject: [PATCH] Dashboard picture: SolarEdge roof panels show their power
+ like the roof card below (same estimate when the optimizer values in the
+ portal are old); numbers also on the narrow panels of the wing strip
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EySGZA8yjfEJSVLntYiyLW
+---
+ include/HistoryPage.h | 27 ++++++++++++++-------------
+ 1 file changed, 14 insertions(+), 13 deletions(-)
+
+diff --git a/include/HistoryPage.h b/include/HistoryPage.h
+index 8623d04..09e7a19 100644
+--- a/include/HistoryPage.h
++++ b/include/HistoryPage.h
+@@ -488,20 +488,22 @@ function seOrder(C){ // saved slot -> optimizer assignment, missing slots filled
+   (C.map||[]).forEach((sn,i)=>{if(i<out.length&&sn&&sns.includes(sn)&&!used.has(sn)){out[i]=sn;used.add(sn);}});
+   const rest=sns.filter(sn=>!used.has(sn));return out.map(v=>v||rest.shift());
+ }
++// SolarEdge panels for both roof pictures. Optimizer values in the portal lag behind the site production:
++// when they are old, split the current SolarEdge power over the panels by their share of today's energy
++function seData(C,L,order){if(!(C&&C.opt&&C.opt.length))return [];
++  const wp=C.peak_kw?C.peak_kw*1000/C.opt.length:400;order=order||seOrder(C);
++  const seNow=L.se_valid?(+L.se_w||0):0,fresh=C.opt.filter(o=>!o.st&&o.p!=null),fs=fresh.reduce((a,o)=>a+(+o.p||0),0);
++  const whs=C.opt.reduce((a,o)=>a+(+o.wh||0),0),est=seNow>0&&(fresh.length===0||fs<seNow*0.3);
++  return order.map((sn,k)=>{const o=C.opt.find(z=>z.sn===sn)||{};
++    const share=whs>0?(+o.wh||0)/whs:1/C.opt.length,pw=est?seNow*share:(o.st?0:o.p);
++    return {sn,slot:k,n:o.n+(o.s?' · string '+o.s:''),w:est||C.valid?pw:null,wp,u:est?null:o.u,i:est?null:o.i,wh:o.wh,t:o.t,pm:o.pm,off:!C.valid&&!est,
++      src:est?'SolarEdge – szacunek: moc instalacji podzielona wg dzisiejszej energii panelu (dane optymalizatora z chmury są opóźnione)':'SolarEdge (optymalizator, chmura)',lab:ED.on&&order===ED.order?String(o.n||'?').split('.').slice(-2).join('.'):null};});
++}
+ function roofs(h){LASTH=h;
+   const M=h.mppt||[],C=h.se_cloud,L=h.live||{},R=[];
+   let hm=[];M.forEach(m=>{const ps=(m.panels||[]).length?m.panels:[{name:'MPPT '+m.ch,wp:0,p:m.p,u:m.u,i:m.i,yd:m.yd}];
+     ps.forEach((e,j)=>hm.push({n:'MPPT '+m.ch+(ps.length>1?' · panel '+(j+1):'')+' – '+e.name,w:m.reachable?e.p:null,wp:e.wp,u:m.reachable?e.u:null,i:m.reachable?e.i:null,wh:e.yd,off:!m.reachable,src:'Hoymiles (szacunek z MPPT)'}));});
+-  let se=[];SEC=C;if(C&&C.opt&&C.opt.length){const wp=C.peak_kw?C.peak_kw*1000/C.opt.length:400;
+-    const order=ED.on?ED.order:seOrder(C);
+-    // optimizer values in the portal lag behind the site production: when they are old,
+-    // split the current SolarEdge power over the panels by their share of today's energy
+-    const seNow=L.se_valid?(+L.se_w||0):0,fresh=C.opt.filter(o=>!o.st&&o.p!=null),fs=fresh.reduce((a,o)=>a+(+o.p||0),0);
+-    const whs=C.opt.reduce((a,o)=>a+(+o.wh||0),0),est=seNow>0&&(fresh.length===0||fs<seNow*0.3);
+-    se=order.map((sn,k)=>{const o=C.opt.find(z=>z.sn===sn)||{};
+-      const share=whs>0?(+o.wh||0)/whs:1/C.opt.length,pw=est?seNow*share:(o.st?0:o.p);
+-      return {sn,slot:k,n:o.n+(o.s?' · string '+o.s:''),w:pw,wp,u:est?null:o.u,i:est?null:o.i,wh:o.wh,t:o.t,pm:o.pm,off:!C.valid,
+-        src:est?'SolarEdge – szacunek: moc instalacji podzielona wg dzisiejszej energii panelu (dane optymalizatora z chmury są opóźnione)':'SolarEdge (optymalizator, chmura)',lab:ED.on?String(o.n||'?').split('.').slice(-2).join('.'):null};});}
++  SEC=C;const se=seData(C,L,ED.on?ED.order:null);
+   const head=(t,n,v,col)=>`<div class="rhd"><b>${t}</b><span class="mu">${n?n+' '+(n==1?'panel':(n%10>=2&&n%10<=4&&(n%100<10||n%100>=20)?'panele':'paneli')):''}</span><span class="rw" style="color:${col}">${v}</span></div>`;
+   R.push(`<div class="roof">${head('Dach · SolarEdge',se.length,L.se_valid?w(L.se_w):'–','#3b82f6')}${roofSvg(se)}${se.length?
+     (ED.on?`<div class="redit"><span>Tryb przypisywania: dotknij panel na rysunku i wybierz optymalizator.</span><button class="btn" id="edSave">Zapisz układ</button><button class="btn sec" id="edCancel">Anuluj</button></div>`
+@@ -544,8 +546,7 @@ function pvGrid(A,B,D,n,rows,vals,colMajor){ // parallelogram A=front-left, B=fr
+ }
+ function scene(h){ // the house seen slightly from above and from the garden
+   const L=h.live||{},C=h.se_cloud,M=h.mppt||[];
+-  let se=[];if(C&&C.opt&&C.opt.length){const wp=C.peak_kw?C.peak_kw*1000/C.opt.length:400,order=seOrder(C);
+-    se=order.map(sn=>{const o=C.opt.find(z=>z.sn===sn)||{};return {w:C.valid?(o.st?0:o.p):null,wp};});}
++  const se=seData(C,L,null);
+   const seN=se.length||11;
+   let hm=[];M.forEach(m=>{const ps=(m.panels||[]).length?m.panels:[{p:m.p,wp:0}];ps.forEach(e=>hm.push({w:m.reachable?e.p:null,wp:e.wp}));});
+   const hmN=hm.length||8,fmt=v=>v==null?'–':w(v);
+@@ -553,7 +554,7 @@ function scene(h){ // the house seen slightly from above and from the garden
+   const panel=(cx,cy,w2,h2,x,own)=>{const q=[[cx-w2/2,cy-h2/2],[cx+w2/2,cy-h2/2],[cx+w2/2,cy+h2/2],[cx-w2/2,cy+h2/2]],c=T(cx,cy);
+     let o=SV('polygon',{class:own?'pv':'pv nb',points:TP(q)});const f=own&&x&&x.wp&&x.w>0?Math.min(1,x.w/x.wp):0;
+     if(f>0)o+=SV('polygon',{class:'pvh',points:TP(q),'fill-opacity':(0.12+f*0.6).toFixed(2)});
+-    if(own&&x&&x.w!=null&&w2>=24&&h2*0.42>=9.5)o+=SV('text',{class:'pvt',x:c[0].toFixed(1),y:(c[1]+2.7).toFixed(1),'font-size':7.5},Math.round(x.w));return o;};
++    const fz=h2*0.42>=9.5?7.5:6.5;if(own&&x&&x.w!=null&&w2>=24&&h2*0.42>=8)o+=SV('text',{class:'pvt',x:c[0].toFixed(1),y:(c[1]+fz*0.36).toFixed(1),'font-size':fz},Math.round(x.w));return o;};
+   let g='';
+   // garden
+   g+=SV('rect',{class:'lawn',x:0,y:198,width:400,height:52})+SV('rect',{class:'lawn2',x:0,y:224,width:400,height:26});
+-- 
+2.43.0
+
