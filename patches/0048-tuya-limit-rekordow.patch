@@ -1,0 +1,197 @@
+From daa7fe9a9775f969c5ec944c0691d9d0b3bb616b Mon Sep 17 00:00:00 2001
+From: Okty <okty111-ux@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 07:02:12 +0100
+Subject: [PATCH] Tuya: only changed values are sent and a daily record budget
+ is kept (Tuya warns above 3500 records per day); records counter on the Tuya
+ page
+
+---
+ include/FusionPages.h |  6 +--
+ include/FusionTuya.h  | 10 +++++
+ src/FusionTuya.cpp    | 88 +++++++++++++++++++++++++++++++++++++------
+ 3 files changed, 90 insertions(+), 14 deletions(-)
+
+diff --git a/include/FusionPages.h b/include/FusionPages.h
+index 6595d9cd..08c36fc5 100644
+--- a/include/FusionPages.h
++++ b/include/FusionPages.h
+@@ -773,7 +773,7 @@ table.ot tr.grp td{background:var(--bg);font-weight:600;color:var(--mu);font-siz
+     <div><label for="reg">Centrum danych</label><select id="reg"><option value="eu">Europa Centralna (m1.tuyaeu.com)</option><option value="eu-w">Europa Zachodnia</option><option value="us">USA Zachód</option><option value="us-e">USA Wschód</option><option value="cn">Chiny</option><option value="in">Indie</option></select><div class="hint">dla Polski: Europa Centralna</div></div>
+     <div><label for="did">Device ID</label><input id="did" type="text" maxlength="40" autocomplete="off" spellcheck="false"></div>
+     <div><label for="sec">Device Secret</label><input id="sec" type="password" maxlength="64" autocomplete="new-password"><div class="hint" id="secH">zostaw puste, aby nie zmieniać</div></div>
+-    <div><label for="iv">Wysyłaj co [s]</label><input id="iv" type="number" min="10" max="3600"><div class="hint">10–3600, zalecane 60</div></div>
++    <div><label for="iv">Wysyłaj co [s]</label><input id="iv" type="number" min="10" max="3600"><div class="hint">10–3600, zalecane 60 – wysyłane są tylko zmienione wartości</div></div>
+   </div>
+   <div class="actions"><button onclick="save()">Zapisz i połącz</button><button class="sec" onclick="test()">Wyślij teraz</button></div>
+ </section>
+@@ -811,9 +811,9 @@ function render(t){
+   const s=!t.enabled?['wyłączone','']:(t.connected?['połączono','ok']:['brak połączenia','err']);
+   $('st').innerHTML=`<span class="pill ${s[1]}">${s[0]}</span>`;$('stT').textContent=t.enabled?t.host+':8883':'';
+   const e=$('err');if(t.enabled&&t.error){e.style.display='';e.textContent=t.error;}else e.style.display='none';
+-  let p={};try{p=JSON.parse(t.payload||'{}').data||{};}catch(x){}
++  const p=t.values||{};
+   const v=k=>p[k]?p[k].value:null,W=x=>x==null?'–':x.toLocaleString('pl-PL')+' W';
+-  $('kv').innerHTML=[['Wysłane raporty',t.sent],['Potwierdzone',t.acked],['Ostatnia odpowiedź',t.last_code<0?'–':t.last_code+' · '+(CODES[t.last_code]||'błąd')],['Ostatnio przyjęte',t.last_ok>1600000000?new Date(t.last_ok*1000).toLocaleTimeString('pl-PL'):'–'],
++  $('kv').innerHTML=[['Wysłane raporty',t.sent],['Potwierdzone',t.acked],['Ostatnia odpowiedź',t.last_code<0?'–':t.last_code+' · '+(CODES[t.last_code]||'błąd')],['Ostatnio przyjęte',t.last_ok>1600000000?new Date(t.last_ok*1000).toLocaleTimeString('pl-PL'):'–'],['Rekordy dziś (limit Tuya 3500)',t.records_today==null?'–':t.records_today.toLocaleString('pl-PL')+(t.records_yesterday?' · wczoraj '+t.records_yesterday.toLocaleString('pl-PL'):'')],
+     ['pv_power',W(v('pv_power'))],['grid_power',W(v('grid_power'))],['energy_today',v('energy_today')==null?'–':v('energy_today').toLocaleString('pl-PL')+' Wh'],['energy_total',v('energy_total')==null?'–':v('energy_total').toLocaleString('pl-PL')+' kWh']]
+     .map(([a,b])=>`<div><span>${a}</span><b>${esc(b)}</b></div>`).join('');
+   if(!filled){$('en').checked=t.enabled;$('reg').value=t.region;$('did').value=t.device_id;$('iv').value=t.interval;$('secH').textContent=t.has_secret?'zapisany – zostaw puste, aby nie zmieniać':'wymagany';filled=true;}
+diff --git a/include/FusionTuya.h b/include/FusionTuya.h
+index b0e7a572..25987552 100644
+--- a/include/FusionTuya.h
++++ b/include/FusionTuya.h
+@@ -55,6 +55,7 @@ private:
+     void* _client = nullptr;
+     volatile bool _connected = false;
+     volatile bool _forceReport = false;
++    bool _sendAll = true;
+     volatile bool _hold = false;
+     std::atomic<int> _holdCount { 0 };
+     bool _wasHeld = false;
+@@ -65,6 +66,15 @@ private:
+     String _lastErr, _lastPayload;
+     time_t _lastOk = 0;
+     String _topicReport, _topicResp;
++
++    // Tuya counts every property in a report as one record (free limit 3500 per day):
++    // only changed values are sent and a daily budget is kept
++    static const int PROPS = 7;
++    long _lastVal[PROPS] = {};
++    uint32_t _lastMs[PROPS] = {};
++    bool _have[PROPS] = {};
++    uint32_t _recToday = 0, _recYesterday = 0, _lastAnyMs = 0;
++    int _recDay = -1;
+     Task _loopTask;
+ };
+ 
+diff --git a/src/FusionTuya.cpp b/src/FusionTuya.cpp
+index c1856920..03546d4f 100644
+--- a/src/FusionTuya.cpp
++++ b/src/FusionTuya.cpp
+@@ -16,6 +16,11 @@
+  *   energy_today      Wh  production today
+  *   energy_month      kWh production this month
+  *   energy_total      kWh lifetime production
++ *
++ * Tuya counts each property of a report as one "record" and warns above 3500 per day,
++ * so only values that changed noticeably are sent (powers: 10 W / 5 %, energy today: 100 Wh,
++ * or any change after 15 min), all of them after (re)connecting or "send now", and the
++ * reports are spaced to 15 min when the day's records pass 2400 and stop at 3200.
+  */
+ #include "FusionTuya.h"
+ #include "Datastore.h"
+@@ -255,6 +260,7 @@ void FusionTuyaClass::loop()
+         return;
+     }
+     if (_forceReport || now - _lastReport >= c.interval * 1000UL) {
++        if (_forceReport) _sendAll = true; // connected or "send now": all values
+         _forceReport = false;
+         _lastReport = now;
+         report();
+@@ -278,20 +284,65 @@ void FusionTuyaClass::report()
+     d["time"] = ms;
+     d["sys"]["ack"] = 1;
+     JsonObject data = d["data"].to<JsonObject>();
+-    auto put = [&](const char* k, long v) {
+-        JsonObject o = data[k].to<JsonObject>();
+-        o["value"] = v;
+-        o["time"] = ms;
++
++    // daily record budget
++    {
++        time_t nowT = time(nullptr);
++        struct tm lt;
++        localtime_r(&nowT, &lt);
++        if (nowT > 1700000000 && lt.tm_yday != _recDay) {
++            if (_recDay >= 0) _recYesterday = _recToday;
++            _recToday = 0;
++            _recDay = lt.tm_yday;
++        }
++    }
++    const bool full = _sendAll;
++    _sendAll = false;
++    const uint32_t nowMs = millis();
++    if (!full && _recToday >= 3200) return; // limit reached: wait for tomorrow
++    if (!full && _recToday >= 2400 && nowMs - _lastAnyMs < 15UL * 60UL * 1000UL) return;
++
++    static const char* const KEYS[PROPS] = { "pv_power", "hoymiles_power", "solaredge_power", "grid_power", "energy_today",
++        "energy_month", "energy_total" };
++    long val[PROPS];
++    bool has[PROPS] = {};
++    auto set = [&](int i, long v) {
++        val[i] = v;
++        has[i] = true;
+     };
+-    put("pv_power", lroundf(hoyW + seW));
+-    put("hoymiles_power", lroundf(hoyW));
+-    put("solaredge_power", lroundf(seW));
+-    if (se.valid && se.meterValid) put("grid_power", lroundf(se.meterPower));
++    set(0, lroundf(hoyW + seW));
++    set(1, lroundf(hoyW));
++    set(2, lroundf(seW));
++    if (se.valid && se.meterValid) set(3, lroundf(se.meterPower));
+     if (s.valid) {
+-        put("energy_today", lroundf((max(0.0f, s.today.hoy) + max(0.0f, s.today.se)) * 1000.0f));
+-        put("energy_month", lroundf(max(0.0f, s.month.hoy) + max(0.0f, s.month.se)));
++        set(4, lroundf((max(0.0f, s.today.hoy) + max(0.0f, s.today.se)) * 1000.0f));
++        set(5, lroundf(max(0.0f, s.month.hoy) + max(0.0f, s.month.se)));
+         const float lt = max(0.0f, s.lifetime.hoy) + max(0.0f, s.lifetime.se);
+-        if (lt > 0) put("energy_total", lroundf(lt));
++        if (lt > 0) set(6, lroundf(lt));
++    }
++    int n = 0;
++    bool pick[PROPS] = {};
++    for (int i = 0; i < PROPS; i++) {
++        if (!has[i]) continue;
++        bool go = full || !_have[i];
++        if (!go && val[i] != _lastVal[i]) {
++            const long diff = labs(val[i] - _lastVal[i]);
++            const bool old = nowMs - _lastMs[i] >= 15UL * 60UL * 1000UL;
++            if (i <= 3) go = old || diff >= max(10L, labs(_lastVal[i]) / 20); // powers
++            else if (i == 4) go = old || diff >= 100; // energy today [Wh]
++            else go = true; // month / total [kWh] change rarely
++        }
++        if (go) {
++            pick[i] = true;
++            n++;
++        }
++    }
++    if (n == 0) return; // nothing changed
++    for (int i = 0; i < PROPS; i++) {
++        if (!pick[i]) continue;
++        JsonObject o = data[KEYS[i]].to<JsonObject>();
++        o["value"] = val[i];
++        o["time"] = ms;
+     }
+     String out;
+     serializeJson(d, out);
+@@ -300,6 +351,14 @@ void FusionTuyaClass::report()
+     if (r >= 0) {
+         _sent++;
+         _lastPayload = out;
++        _recToday += n;
++        _lastAnyMs = nowMs;
++        for (int i = 0; i < PROPS; i++) {
++            if (!pick[i]) continue;
++            _lastVal[i] = val[i];
++            _lastMs[i] = nowMs;
++            _have[i] = true;
++        }
+     } else {
+         _lastErr = "nie udało się wysłać raportu";
+     }
+@@ -321,4 +380,11 @@ void FusionTuyaClass::statusToJson(JsonVariant root)
+     root["last_ok"] = (uint32_t)_lastOk;
+     root["error"] = _lastErr;
+     root["payload"] = _lastPayload;
++    root["records_today"] = _recToday;
++    root["records_yesterday"] = _recYesterday;
++    JsonObject vals = root["values"].to<JsonObject>();
++    static const char* const K[PROPS] = { "pv_power", "hoymiles_power", "solaredge_power", "grid_power", "energy_today",
++        "energy_month", "energy_total" };
++    for (int i = 0; i < PROPS; i++)
++        if (_have[i]) vals[K[i]]["value"] = _lastVal[i];
+ }
+-- 
+2.43.0
+
