@@ -1,0 +1,85 @@
+From 5a598ded45d5247ea017fbcfea06a8f0e49e7b9c Mon Sep 17 00:00:00 2001
+From: Okty <okty111-ux@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 17:06:19 +0100
+Subject: [PATCH] Dashboard: the panels on the roof and terrace pictures can
+ show today's energy of every panel (kWh), the power or both; choice
+ remembered in the browser
+
+---
+ include/HistoryPage.h | 24 ++++++++++++++++++------
+ 1 file changed, 18 insertions(+), 6 deletions(-)
+
+diff --git a/include/HistoryPage.h b/include/HistoryPage.h
+index a4f44add..109a6b0a 100644
+--- a/include/HistoryPage.h
++++ b/include/HistoryPage.h
+@@ -188,7 +188,7 @@ section.chart{overflow:visible}
+ #mppt,#tabele,#wykres{scroll-margin-top:64px}
+ 
+ .roofs{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}
+-.roof{display:flex;flex-direction:column;gap:8px}.rhd{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}.rhd .rw{margin-left:auto;font-weight:700;font-size:18px}
++.roof{display:flex;flex-direction:column;gap:8px}.pvmode{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:13px}.pvmode .btn{padding:4px 10px;font-size:13px}.pvmode .mu{font-size:12px}.rhd{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}.rhd .rw{margin-left:auto;font-weight:700;font-size:18px}
+ .rsh{position:relative;padding:26px 14px 16px;background:linear-gradient(180deg,#334155,#1e293b);clip-path:polygon(7% 0,93% 0,100% 100%,0 100%);border-radius:6px}
+ .rsh:before{content:"";position:absolute;left:7%;right:7%;top:0;height:6px;background:#475569}
+ .rgr{display:flex;flex-wrap:wrap;justify-content:center;gap:14px}.rg{display:flex;flex-direction:column;align-items:center;gap:4px}
+@@ -422,11 +422,19 @@ function mppt(h){
+ const RP={};
+ function heat(f){f=Math.max(0,Math.min(1,f||0));const c=[[30,41,59],[29,78,216],[14,165,233],[250,204,21]];const x=f*3,i=Math.min(2,Math.floor(x)),t=x-i;
+   return 'rgb('+c[i].map((v,k)=>Math.round(v+(c[i+1][k]-v)*t)).join(',')+')';}
++// what the panels show: power now, energy today or both (remembered in this browser)
++let PVM='both';try{PVM=localStorage.getItem('fusion.pvm')||'both';}catch(e){}
++const kwhP=wh=>wh==null?'–':(wh/1000).toFixed(wh<9995?2:1).replace('.',',');
+ function pvSlot(id,k,x,pts,ctr,ang,fs){ // one clickable panel: x={w,wp,...} or null (neighbour)
+   const own=!!x,f=own&&x.wp&&x.w>0?Math.min(1,x.w/x.wp):0;
+   let o=`<g class="sp${own?'':' nb'}"${own?` data-k="${id}${k}"`:''}><polygon class="spb" points="${pts}"${own&&!x.off?` style="fill:${heat(f)}"`:''}/>`;
+-  if(own){RP[id+k]=x;const t=x.lab!=null?x.lab:(x.off||x.w==null?'–':Math.round(x.w));
+-    o+=`<text x="${ctr[0].toFixed(1)}" y="${(ctr[1]+fs*.36).toFixed(1)}" font-size="${fs}"${ang?` transform="rotate(${ang} ${ctr[0].toFixed(1)} ${ctr[1].toFixed(1)})"`:''} style="fill:${f<0.6?'#fff':'#1f1700'}">${t}</text>`;}
++  if(own){RP[id+k]=x;const pw=x.off||x.w==null?'–':Math.round(x.w),en=kwhP(x.wh),col=f<0.6?'#fff':'#1f1700';
++    const tr=ang?` transform="rotate(${ang} ${ctr[0].toFixed(1)} ${ctr[1].toFixed(1)})"`:'';
++    const P=pts.split(' ').map(q=>q.split(',').map(Number)),side=Math.min(...P.map((q,i)=>{const r=P[(i+1)%P.length];return Math.hypot(r[0]-q[0],r[1]-q[1]);}));
++    const T=(t,dy,fz,op)=>`<text x="${ctr[0].toFixed(1)}" y="${(ctr[1]+dy).toFixed(1)}" font-size="${fz}"${tr} style="fill:${col}${op?';opacity:'+op:''}">${t}</text>`;
++    if(x.lab!=null)o+=T(x.lab,fs*.36,fs);
++    else if(PVM==='both'&&side>=14){const z=Math.min(fs,side/2.2);o+=T(pw,-z*.08,z.toFixed(1))+T(en,z*.86,(z*.8).toFixed(1),.9);}
++    else o+=T(PVM==='wh'?en:pw,fs*.36,fs);}
+   return o+'</g>';
+ }
+ function rect(cx,cy,w,h,ang){ // rotated rectangle -> points + centre
+@@ -525,7 +533,10 @@ function roofs(h){LASTH=h;
+       TED.on?`<div class="redit"><span>Tryb przypisywania: dotknij panel na rysunku i wybierz, które wejście MPPT i który panel to jest.</span><button class="btn" id="tdSave">Zapisz układ</button><button class="btn sec" id="tdCancel">Anuluj</button></div>`
+             :`<div class="redit"><button class="btn sec" id="tdStart">Przypisz panele</button><span class="mu">ustaw, który panel ze stringów Hoymilesa leży w którym miejscu tarasu</span></div>`}</div>`);}
+   $('rNote').textContent=C&&C.opt&&C.opt.length?(C.valid?' · SolarEdge z chmury, '+(C.age_s<120?'przed chwilą':'sprzed '+Math.round(C.age_s/60)+' min'):' · SolarEdge: brak danych z chmury'):'';
++  const MB=(m,t)=>`<button class="btn${PVM===m?'':' sec'}" data-pvm="${m}">${t}</button>`;
++  R.unshift(`<div class="pvmode"><span>Na panelach:</span>${MB('w','moc')}${MB('wh','energia dziś')}${MB('both','oba')}<span class="mu">${PVM==='both'?'góra: moc [W] · dół: energia dziś [kWh]':(PVM==='wh'?'energia dziś [kWh]':'moc teraz [W]')}</span></div>`);
+   $('dachy').style.display='';$('roofs').innerHTML=R.join('');
++  $('roofs').querySelectorAll('[data-pvm]').forEach(b=>b.onclick=()=>{PVM=b.dataset.pvm;try{localStorage.setItem('fusion.pvm',PVM);}catch(e){}roofs(LASTH);scene(LASTH);});
+   if($('edStart'))$('edStart').onclick=()=>{TED={on:false,order:[]};ED={on:true,order:seOrder(SEC)};roofs(LASTH);$('rDet').textContent='Dotknij panel na dachu.';};
+   if($('edCancel'))$('edCancel').onclick=()=>{ED={on:false,order:[]};roofs(LASTH);$('rDet').textContent='';};
+   if($('edSave'))$('edSave').onclick=async()=>{try{const r=await fetch('/api/fusion/secloud/map',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'data='+encodeURIComponent(JSON.stringify({map:ED.order}))});
+@@ -565,20 +576,21 @@ function pvGrid(A,B,D,n,rows,vals,colMajor){ // parallelogram A=front-left, B=fr
+     const x=vals[k]||{},f=x.wp&&x.w>0?Math.min(1,x.w/x.wp):0,ctr=P((u0+u1)/2,(v0+v1)/2);
+     o+=SV('polygon',{class:'pv',points:pts});
+     if(f>0)o+=SV('polygon',{class:'pvh',points:pts,'fill-opacity':(0.12+f*0.6).toFixed(2)});
+-    if(x.w!=null&&cw>=13)o+=SV('text',{class:'pvt',x:ctr[0].toFixed(1),y:(ctr[1]+2.3).toFixed(1),'font-size':cw>=19?7:6},Math.round(x.w));}
++    const tv=PVM==='wh'?(x.wh!=null?kwhP(x.wh):null):(x.w!=null?Math.round(x.w):null);
++    if(tv!=null&&cw>=13)o+=SV('text',{class:'pvt',x:ctr[0].toFixed(1),y:(ctr[1]+2.3).toFixed(1),'font-size':cw>=19?7:6},tv);}
+   return o;
+ }
+ function scene(h){ // the house seen slightly from above and from the garden
+   const L=h.live||{},C=h.se_cloud,M=h.mppt||[];
+   const se=seData(C,L,null);
+   const seN=se.length||11;
+-  const hm=hmPlaced(M).map(x=>({w:x.w,wp:x.wp}));
++  const hm=hmPlaced(M).map(x=>({w:x.w,wp:x.wp,wh:x.wh}));
+   const hmN=hm.length||8,fmt=v=>v==null?'–':w(v);
+   const T=(x,y)=>[20+(x-40),10+(y-40)*0.42],TP=pts=>pts.map(([x,y])=>T(x,y).map(v=>v.toFixed(1)).join(',')).join(' ');
+   const panel=(cx,cy,w2,h2,x,own)=>{const q=[[cx-w2/2,cy-h2/2],[cx+w2/2,cy-h2/2],[cx+w2/2,cy+h2/2],[cx-w2/2,cy+h2/2]],c=T(cx,cy);
+     let o=SV('polygon',{class:own?'pv':'pv nb',points:TP(q)});const f=own&&x&&x.wp&&x.w>0?Math.min(1,x.w/x.wp):0;
+     if(f>0)o+=SV('polygon',{class:'pvh',points:TP(q),'fill-opacity':(0.12+f*0.6).toFixed(2)});
+-    const fz=h2*0.42>=9.5?7.5:6.5;if(own&&x&&x.w!=null&&w2>=24&&h2*0.42>=8)o+=SV('text',{class:'pvt',x:c[0].toFixed(1),y:(c[1]+fz*0.36).toFixed(1),'font-size':fz},Math.round(x.w));return o;};
++    const fz=h2*0.42>=9.5?7.5:6.5,tv=!x?null:(PVM==='wh'?(x.wh!=null?kwhP(x.wh):null):(x.w!=null?Math.round(x.w):null));if(own&&tv!=null&&w2>=24&&h2*0.42>=8)o+=SV('text',{class:'pvt',x:c[0].toFixed(1),y:(c[1]+fz*0.36).toFixed(1),'font-size':fz},tv);return o;};
+   let g='';
+   // garden
+   g+=SV('rect',{class:'lawn',x:0,y:198,width:400,height:52})+SV('rect',{class:'lawn2',x:0,y:224,width:400,height:26});
+-- 
+2.43.0
+
