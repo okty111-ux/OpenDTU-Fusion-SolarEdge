@@ -1,0 +1,171 @@
+From 2408fc79c5d877f74497cb22455e0306af947630 Mon Sep 17 00:00:00 2001
+From: Okty <okty111-ux@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 12:22:03 +0100
+Subject: [PATCH] Display: hold the touch screen (or BOOT) for 5 s to check for
+ an update from GitHub, hold 5 s again within 2 minutes to install it;
+ progress shown on the screen. A hold of 1-5 s still toggles automatic page
+ switching
+
+---
+ include/FusionDisplay.h |  6 ++-
+ src/FusionDisplay.cpp   | 87 ++++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 91 insertions(+), 2 deletions(-)
+
+diff --git a/include/FusionDisplay.h b/include/FusionDisplay.h
+index 21c6cb32..a35bd954 100644
+--- a/include/FusionDisplay.h
++++ b/include/FusionDisplay.h
+@@ -115,7 +115,11 @@ private:
+     uint32_t _lastDraw = 0, _lastSwitch = 0, _lastActivity = 0;
+     uint32_t _overlayUntil = 0;
+     String _ov1, _ov2;
+-    bool _btnDown = false, _btnLongDone = false;
++    bool _btnDown = false, _btnLongDone = false, _btnUpdDone = false;
++    // update from the display: hold 5 s = check, then hold 5 s again = install
++    void updateStep(uint32_t now, bool hold);
++    uint8_t _updStep = 0; // 0 none, 1 checking, 2 offered, 3 installing
++    uint32_t _updSince = 0;
+     uint32_t _btnSince = 0, _btnChange = 0;
+     volatile bool _webNext = false;
+ };
+diff --git a/src/FusionDisplay.cpp b/src/FusionDisplay.cpp
+index afbd15b1..2baf5e74 100644
+--- a/src/FusionDisplay.cpp
++++ b/src/FusionDisplay.cpp
+@@ -5,6 +5,7 @@
+ #include "EnergyHistory.h"
+ #include "FusionDisplayPages.h"
+ #include "FusionTftPages.h"
++#include "FusionUpdate.h"
+ #include "HoymilesChannels.h"
+ #include "SdLogger.h"
+ #include "SolarEdge.h"
+@@ -23,6 +24,7 @@
+ static const char* TAG = "fdisplay";
+ static const char* CFG_FILE = "/display.json";
+ static const uint32_t LONG_PRESS_MS = 1000;
++static const uint32_t UPDATE_HOLD_MS = 5000; // hold: check / install the update from GitHub
+ static const uint32_t DEBOUNCE_MS = 30;
+ 
+ FusionDisplayClass FusionDisplay;
+@@ -592,6 +594,75 @@ uint8_t FusionDisplayClass::prevAvailable(const FdData& d, uint8_t from)
+     return FD_PAGE_POWER;
+ }
+ 
++// update from the display: 1st hold = check, then (within 2 min) 2nd hold = install
++void FusionDisplayClass::updateStep(uint32_t now, bool hold)
++{
++    auto show = [&](const String& a, const String& b, uint32_t ms) {
++        _ov1 = a;
++        _ov2 = b;
++        _overlayUntil = now + ms;
++        _forceRedraw = true;
++    };
++    if (hold) {
++        _lastActivity = now;
++        if (_updStep == 2) {
++            if (FusionUpdate.requestInstall()) {
++                _updStep = 3;
++                _updSince = now;
++                show("Aktualizacja", "pobieranie…", 3000);
++            } else {
++                _updStep = 0;
++                show("Aktualizacja", "nie można teraz zainstalować", 3000);
++            }
++        } else if (_updStep == 0) {
++            if (FusionUpdate.requestCheck()) {
++                _updStep = 1;
++                _updSince = now;
++                show("Aktualizacja", "sprawdzam GitHub…", 3000);
++            } else {
++                show("Aktualizacja", "trwa inne zadanie, spróbuj za chwilę", 3000);
++            }
++        }
++        return;
++    }
++    if (_updStep == 0 || now - _lastDraw < 1000) return;
++    JsonDocument doc;
++    FusionUpdate.toJson(doc.to<JsonVariant>());
++    const bool busy = doc["busy"] | false;
++    const String state = doc["state"] | "";
++    const String msg = doc["message"] | "";
++    if (_updStep == 1) {
++        if (busy && now - _updSince < 60000UL) {
++            show("Aktualizacja", "sprawdzam GitHub…", 1500);
++        } else if (doc["available"] | false) {
++            _updStep = 2;
++            _updSince = now;
++            show(String("Dostępna v") + (int)(doc["latest"]["version"] | 0) + " (masz v" + (int)(doc["version"] | 0) + ")",
++                "przytrzymaj 5 s, aby zainstalować", 15000);
++        } else {
++            _updStep = 0;
++            show("Aktualizacja", state == "error" ? (msg.length() ? msg : String("błąd sprawdzania"))
++                                                  : String("masz najnowszą v") + (int)(doc["version"] | 0), 5000);
++        }
++    } else if (_updStep == 2) {
++        if (now - _updSince > 120000UL) _updStep = 0; // offer expired
++    } else if (_updStep == 3) {
++        const uint32_t done = doc["done"] | 0, total = doc["total"] | 0;
++        if (state == "error") {
++            _updStep = 0;
++            show("Aktualizacja nieudana", msg.length() ? msg : String("błąd"), 8000);
++        } else if (state == "done") {
++            show("Zainstalowano", "ponowne uruchomienie…", 10000);
++        } else {
++            char b[32];
++            if (total) snprintf(b, sizeof(b), "%s %u%%", state == "verifying" ? "sprawdzanie" : "pobieranie",
++                           (unsigned)(100ULL * done / total));
++            else strlcpy(b, "pobieranie…", sizeof(b));
++            show("Aktualizacja", b, 2000);
++        }
++    }
++}
++
+ void FusionDisplayClass::loop()
+ {
+     if (!_cfg.enabled || !_started) return;
+@@ -602,19 +673,32 @@ void FusionDisplayClass::loop()
+     bool shortPress = false, longPress = false;
+     const bool down = digitalRead(FD_PIN_BUTTON) == LOW || (_cfg.encSw >= 0 && digitalRead(_cfg.encSw) == LOW)
+         || (tft && touchPressed());
++    bool updHold = false;
+     if (down != _btnDown && now - _btnChange > DEBOUNCE_MS) {
+         _btnDown = down;
+         _btnChange = now;
+         if (down) {
+             _btnSince = now;
+             _btnLongDone = false;
++            _btnUpdDone = false;
+         } else if (!_btnLongDone) {
+             shortPress = true;
++        } else if (!_btnUpdDone || _sleeping) {
++            longPress = true; // released between 1 and 5 s (or any hold while the screen sleeps: wake)
+         }
+     }
+     if (_btnDown && !_btnLongDone && now - _btnSince >= LONG_PRESS_MS) {
+         _btnLongDone = true;
+-        longPress = true;
++        if (!_sleeping) {
++            _ov1 = "Puść = autoprzełączanie";
++            _ov2 = _updStep == 2 ? "trzymaj 5 s = zainstaluj" : "trzymaj 5 s = aktualizacja";
++            _overlayUntil = now + UPDATE_HOLD_MS;
++            _forceRedraw = true;
++        }
++    }
++    if (_btnDown && _btnLongDone && !_btnUpdDone && now - _btnSince >= UPDATE_HOLD_MS) {
++        _btnUpdDone = true;
++        if (!_sleeping) updHold = true;
+     }
+     if (_webNext) {
+         _webNext = false;
+@@ -657,6 +741,7 @@ void FusionDisplayClass::loop()
+         for (int i = 0; i < -turn; i++) _page = prevAvailable(d, _page);
+         _lastSwitch = now;
+     }
++    updateStep(now, updHold);
+     if (longPress) {
+         _autoOn = !_autoOn;
+         _ov1 = "Automatyczne przełączanie";
+-- 
+2.43.0
+
