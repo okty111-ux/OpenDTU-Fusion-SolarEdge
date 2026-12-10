@@ -1,0 +1,38 @@
+From 66670566b3ecbc50c7e755139059899f7899c3b5 Mon Sep 17 00:00:00 2001
+From: Okty <okty111-ux@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 11:09:23 +0100
+Subject: [PATCH] Display: SolarEdge from the cloud portal counts as present
+ (power, today's energy and the SolarEdge page were shown as switched off when
+ local Modbus is not used)
+
+---
+ src/FusionDisplay.cpp | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/FusionDisplay.cpp b/src/FusionDisplay.cpp
+index 304104e0..afbd15b1 100644
+--- a/src/FusionDisplay.cpp
++++ b/src/FusionDisplay.cpp
+@@ -8,6 +8,7 @@
+ #include "HoymilesChannels.h"
+ #include "SdLogger.h"
+ #include "SolarEdge.h"
++#include "SolarEdgeCloud.h"
+ #include <Hoymiles.h>
+ #include <LittleFS.h>
+ #include <NetworkSettings.h>
+@@ -722,7 +723,10 @@ void FusionDisplayClass::collect(FdData& d)
+     d.hoyReachable = Datastore.getIsAtLeastOneReachable();
+     const SolarEdgeData se = SolarEdge.getData();
+     const SolarEdgeConfig sc = SolarEdge.getConfig();
+-    d.seConfigured = sc.enabled && (sc.transport == SE_TRANSPORT_RTU || sc.host.length() > 0);
++    // SolarEdge counts as present with local Modbus or with the cloud portal
++    // (getData() fills the values from the cloud when Modbus is off, like the web dashboard)
++    d.seConfigured = (sc.enabled && (sc.transport == SE_TRANSPORT_RTU || sc.host.length() > 0))
++        || SolarEdgeCloud.getConfig().enabled;
+     d.seValid = se.valid;
+     d.seW = se.valid ? se.acPower : 0;
+     d.meterValid = se.valid && se.meterValid;
+-- 
+2.43.0
+
