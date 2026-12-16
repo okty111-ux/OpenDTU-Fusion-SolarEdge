@@ -1,0 +1,689 @@
+From 0a7d3ffa3c9f7cf3a51b5b7c266d68ae296cee06 Mon Sep 17 00:00:00 2001
+From: Okty <okty@localhost>
+Date: Wed, 16 Dec 2026 20:49:10 +0100
+Subject: [PATCH] Diagnostics and self-healing: every 5 minutes RAM, PSRAM,
+ tasks, main-loop stalls, Wi-Fi and the web server answer time (self-test
+ request) are recorded (24 h, kept across restarts, /fusion/diag); events with
+ the reset reason; automatic restart (settings kept) when the web server stops
+ answering 3 times in a row, when internal RAM stays too low, and every night
+ at 03:30 after 20 h of running
+
+---
+ include/FusionDiag.h     |  83 +++++++++
+ include/FusionDiagPage.h |  46 +++++
+ include/FusionPages.h    |  14 +-
+ include/FusionUpdate.h   |   1 +
+ include/HistoryPage.h    |   2 +-
+ src/FusionDiag.cpp       | 368 +++++++++++++++++++++++++++++++++++++++
+ src/WebApi_fusion.cpp    |  17 ++
+ src/main.cpp             |   2 +
+ 8 files changed, 525 insertions(+), 8 deletions(-)
+ create mode 100644 include/FusionDiag.h
+ create mode 100644 include/FusionDiagPage.h
+ create mode 100644 src/FusionDiag.cpp
+
+diff --git a/include/FusionDiag.h b/include/FusionDiag.h
+new file mode 100644
+index 0000000..f266bfd
+--- /dev/null
++++ b/include/FusionDiag.h
+@@ -0,0 +1,83 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Fusion diagnostics and self-healing.
++ *
++ * - every 5 minutes a sample: internal RAM free / largest block, PSRAM free,
++ *   number of tasks, longest stall of the main loop, Wi-Fi signal and the
++ *   answer time of the web server (a request to itself);
++ *   the last 288 samples (24 h) are kept in /fusion_diag.bin and survive restarts
++ * - events (start with the reset reason, automatic restarts) in /fusion_diag.txt
++ * - self-healing restart (settings are kept):
++ *     the web server did not answer 3 times in a row (2 minutes apart),
++ *     the internal RAM stays too low for 3 minutes,
++ *     every night at 03:30 when Fusion has been running for more than 20 hours
++ *
++ *   GET /api/fusion/ping   "ok" (no login, used by the self-test)
++ *   GET /api/fusion/diag   current values, samples and events (read-only login)
++ *   GET /fusion/diag       page with the same data
++ */
++#pragma once
++
++#include <Arduino.h>
++#include <ArduinoJson.h>
++#include <TaskSchedulerDeclarations.h>
++#include <atomic>
++#include <mutex>
++
++struct FusionDiagSample {
++    uint32_t time; // unix time
++    uint32_t uptime; // s
++    uint32_t heapFree; // internal RAM, bytes
++    uint32_t heapBlock; // largest internal block, bytes
++    uint32_t psFree; // PSRAM, bytes
++    uint16_t pingMs; // web server answer time, 0xFFFF = no answer
++    uint16_t loopMaxMs; // longest gap of the main loop in the last 5 minutes
++    uint8_t tasks;
++    int8_t rssi;
++    uint16_t reserved;
++};
++
++class FusionDiagClass {
++public:
++    void init(Scheduler& scheduler);
++    void toJson(JsonVariant root);
++    void event(const String& text);
++    void saveNow(); // before a planned restart
++
++private:
++    void loop();
++    void takeSample();
++    void load();
++    void save();
++    void restartFor(const String& reason);
++    static void pingTaskEntry(void* arg);
++    void pingTask();
++    int pingOnce(); // ms, -1 = no answer, -2 = cannot connect
++
++    std::mutex _mutex;
++    FusionDiagSample* _ring = nullptr;
++    uint16_t _count = 0; // samples in the ring
++    uint16_t _head = 0; // next write position
++    uint32_t _lastSampleMs = 0;
++    uint32_t _lastSaveMs = 0;
++    uint32_t _lastLoopMs = 0;
++    uint32_t _loopMaxMs = 0;
++    uint32_t _lastHeapCheckMs = 0;
++    uint8_t _lowHeapMin = 0;
++    bool _nightDone = false;
++    bool _restarting = false;
++    uint32_t _restartAt = 0;
++
++    std::atomic<int> _lastPing { 0 }; // ms, -1 no answer, -2 cannot connect, 0 not yet
++    std::atomic<uint32_t> _pingOk { 0 };
++    std::atomic<uint32_t> _pingFail { 0 };
++    std::atomic<uint8_t> _pingFailRow { 0 };
++    std::atomic<bool> _pingWorked { false };
++    std::atomic<bool> _wantRestart { false };
++    String _wantReason;
++
++    String _lastRestartReason;
++    Task _loopTask;
++};
++
++extern FusionDiagClass FusionDiag;
+diff --git a/include/FusionDiagPage.h b/include/FusionDiagPage.h
+new file mode 100644
+index 0000000..e49a9ca
+--- /dev/null
++++ b/include/FusionDiagPage.h
+@@ -0,0 +1,46 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++static const char FUSION_DIAG_HTML[] = R"HTML(<!DOCTYPE html>
++<html lang="pl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
++<title>Fusion – diagnostyka</title>
++<style>
++body{font-family:system-ui,sans-serif;margin:0;padding:16px;background:#f4f6f8;color:#1c232b}
++h1{font-size:20px;margin:0 0 12px}h2{font-size:16px;margin:20px 0 8px}
++.g{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px}
++.c{background:#fff;border-radius:10px;padding:10px 12px;box-shadow:0 1px 2px #0001}
++.c b{display:block;font-size:20px;margin-top:2px}.c span{font-size:12px;color:#5a6672}
++svg{width:100%;height:180px;background:#fff;border-radius:10px}
++pre{background:#fff;border-radius:10px;padding:10px;white-space:pre-wrap;font-size:12px;max-height:320px;overflow:auto}
++table{border-collapse:collapse;width:100%;background:#fff;border-radius:10px;font-size:12px}
++td,th{padding:4px 6px;border-bottom:1px solid #eef;text-align:right}th{color:#5a6672}
++.bad{color:#c62828;font-weight:600}a{color:#1565c0}
++@media(prefers-color-scheme:dark){body{background:#12161b;color:#e3e8ee}.c,svg,pre,table{background:#1c232b}td,th{border-color:#2a333d}.c span,th{color:#93a0ad}}
++</style></head><body>
++<a href="/">&larr; Fusion</a>
++<h1>Diagnostyka</h1>
++<div class="g" id="now"></div>
++<h2>Wolna pamięć RAM (KB) i czas odpowiedzi strony (ms), ostatnie 24 h</h2>
++<svg id="ch" viewBox="0 0 600 180" preserveAspectRatio="none"></svg>
++<div style="font-size:12px;margin-top:4px"><span style="color:#2e7d32">&#9632;</span> RAM wolne &nbsp; <span style="color:#1565c0">&#9632;</span> największy blok &nbsp; <span style="color:#ef6c00">&#9632;</span> odpowiedź strony</div>
++<h2>Zdarzenia</h2><pre id="ev">…</pre>
++<h2>Pomiary co 5 minut</h2>
++<div style="overflow:auto"><table><thead><tr><th>czas</th><th>działa</th><th>RAM KB</th><th>blok KB</th><th>PSRAM KB</th><th>strona ms</th><th>pętla ms</th><th>zadania</th><th>Wi-Fi dBm</th></tr></thead><tbody id="tb"></tbody></table></div>
++<script>
++const kb=v=>Math.round(v/1024),h=s=>s<3600?Math.round(s/60)+' min':(s/3600).toFixed(1)+' h';
++const tm=t=>t>1700000000?new Date(t*1000).toLocaleString('pl-PL',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}):'–';
++function card(n,v,bad){return `<div class="c"><span>${n}</span><b class="${bad?'bad':''}">${v}</b></div>`}
++function line(pts,max,col){if(!pts.length)return'';return `<polyline fill="none" stroke="${col}" stroke-width="2" points="${pts.map((p,i)=>`${(i/(Math.max(1,pts.length-1))*600).toFixed(1)},${(175-Math.min(1,p/max)*165).toFixed(1)}`).join(' ')}"/>`}
++async function go(){
++ try{const d=await (await fetch('/api/fusion/diag')).json();
++ const p=d.ping>0?d.ping+' ms':d.ping==0?'czekam':'brak odp.';
++ now.innerHTML=card('Działa od',h(d.uptime))+card('RAM wolne',kb(d.heap_free)+' KB',d.heap_free<24576)+card('Największy blok',kb(d.heap_block)+' KB',d.heap_block<12288)+card('Najmniej od startu',kb(d.heap_min)+' KB')+card('PSRAM wolne',kb(d.ps_free)+' KB')+card('Odpowiedź strony',p,d.ping<0||d.ping>3000)+card('Zadania',d.tasks)+card('Wi-Fi',d.rssi?d.rssi+' dBm':'–')+card('Ostatni start',d.reset);
++ const s=d.samples||[],mx=Math.max(...s.map(x=>x[2]),1);
++ const pm=Math.max(...s.map(x=>x[5]>0?x[5]:0),1000);
++ ch.innerHTML=line(s.map(x=>x[2]),mx,'#2e7d32')+line(s.map(x=>x[3]),mx,'#1565c0')+line(s.map(x=>x[5]<0?pm:x[5]),pm,'#ef6c00');
++ ev.textContent=d.events||'(brak)';
++ tb.innerHTML=s.slice().reverse().map(x=>`<tr><td>${tm(x[0])}</td><td>${h(x[1])}</td><td>${kb(x[2])}</td><td>${kb(x[3])}</td><td>${kb(x[4])}</td><td class="${x[5]<0||x[5]>3000?'bad':''}">${x[5]<0?'brak':x[5]||'–'}</td><td>${x[6]}</td><td>${x[7]}</td><td>${x[8]||'–'}</td></tr>`).join('');
++ }catch(e){now.textContent='Błąd odczytu: '+e}
++}
++go();setInterval(go,60000);
++</script></body></html>)HTML";
+diff --git a/include/FusionPages.h b/include/FusionPages.h
+index 08c36fc..35ef84f 100644
+--- a/include/FusionPages.h
++++ b/include/FusionPages.h
+@@ -106,7 +106,7 @@ table.ot tr.grp td{background:var(--bg);font-weight:600;color:var(--mu);font-siz
+ </style>
+ </head>
+ <body>
+-<div class="app"><aside class="side" id="side" aria-label="Menu"><div class="brand"><div class="mk"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></div><div><b>Fusion</b><small>Hoymiles + SolarEdge</small></div></div><div class="grp">Instalacja</div><a class="it" href="/history"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/></svg><span>Pulpit</span></a><a class="it" href="/history#wykres"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg><span>Wykresy</span></a><a class="it" href="/history#dachy"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12 12 4l10 8"/><path d="M5 10v10h14V10"/><path d="M8 14h8M8 17h8"/></svg><span>Dachy</span></a><a class="it" href="/history#mppt"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1"/><path d="M3 10h18M9 4v12M15 4v12M12 16v4M8 20h8"/></svg><span>Inwertery i panele</span></a><a class="it" href="/history#tabele"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg><span>Historia</span></a><div class="grp">Urządzenie</div><a class="it" href="/sd"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h7l4 4v13a1 1 0 0 1-1 1H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M10 7v3M13 7v3M16 8v2"/></svg><span>Karta SD</span></a><a class="it" href="/fusion/settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg><span>Ustawienia</span></a><a class="it" href="/fusion/secloud"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura SolarEdge</span></a><a class="it" href="/fusion/energa"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h3M13 16l3-4"/></svg><span>Licznik Energa</span></a><a class="it" href="/fusion/tuya"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura Tuya</span></a><a class="it" href="/fusion/update"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 17v3h16v-3"/></svg><span>Aktualizacja z GitHuba</span></a><a class="it" href="/?opendtu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11a7 7 0 0 1 14 0"/><path d="M8.5 11a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="11" r="1"/><path d="M12 12v9"/></svg><span>OpenDTU</span></a><div class="foot">OpenDTU Fusion v2<span id="sideVer"></span><br><span id="sideSt">dane lokalne, bez chmury</span><span class="cred">Przygotował Okty z materiałów dostępnych na GitHub</span></div></aside><div class="scrim" id="scrim"></div><div class="content"><div class="top"><button class="burger" id="burger" aria-label="Otwórz menu" aria-controls="side" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1>Karta microSD</h1><div class="t" id="now"></div></div>
++<div class="app"><aside class="side" id="side" aria-label="Menu"><div class="brand"><div class="mk"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></div><div><b>Fusion</b><small>Hoymiles + SolarEdge</small></div></div><div class="grp">Instalacja</div><a class="it" href="/history"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/></svg><span>Pulpit</span></a><a class="it" href="/history#wykres"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg><span>Wykresy</span></a><a class="it" href="/history#dachy"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12 12 4l10 8"/><path d="M5 10v10h14V10"/><path d="M8 14h8M8 17h8"/></svg><span>Dachy</span></a><a class="it" href="/history#mppt"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1"/><path d="M3 10h18M9 4v12M15 4v12M12 16v4M8 20h8"/></svg><span>Inwertery i panele</span></a><a class="it" href="/history#tabele"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg><span>Historia</span></a><div class="grp">Urządzenie</div><a class="it" href="/sd"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h7l4 4v13a1 1 0 0 1-1 1H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M10 7v3M13 7v3M16 8v2"/></svg><span>Karta SD</span></a><a class="it" href="/fusion/settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg><span>Ustawienia</span></a><a class="it" href="/fusion/secloud"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura SolarEdge</span></a><a class="it" href="/fusion/energa"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h3M13 16l3-4"/></svg><span>Licznik Energa</span></a><a class="it" href="/fusion/tuya"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura Tuya</span></a><a class="it" href="/fusion/update"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 17v3h16v-3"/></svg><span>Aktualizacja z GitHuba</span></a><a class="it" href="/fusion/diag"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l2-5 4 10 2-5h6"/></svg><span>Diagnostyka</span></a><a class="it" href="/?opendtu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11a7 7 0 0 1 14 0"/><path d="M8.5 11a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="11" r="1"/><path d="M12 12v9"/></svg><span>OpenDTU</span></a><div class="foot">OpenDTU Fusion v2<span id="sideVer"></span><br><span id="sideSt">dane lokalne, bez chmury</span><span class="cred">Przygotował Okty z materiałów dostępnych na GitHub</span></div></aside><div class="scrim" id="scrim"></div><div class="content"><div class="top"><button class="burger" id="burger" aria-label="Otwórz menu" aria-controls="side" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1>Karta microSD</h1><div class="t" id="now"></div></div>
+ <main>
+ <section><h3>Stan karty</h3><p class="sub" id="st">–</p>
+   <div class="actions" id="quick"></div></section>
+@@ -259,7 +259,7 @@ table.ot tr.grp td{background:var(--bg);font-weight:600;color:var(--mu);font-siz
+ </style>
+ </head>
+ <body>
+-<div class="app"><aside class="side" id="side" aria-label="Menu"><div class="brand"><div class="mk"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></div><div><b>Fusion</b><small>Hoymiles + SolarEdge</small></div></div><div class="grp">Instalacja</div><a class="it" href="/history"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/></svg><span>Pulpit</span></a><a class="it" href="/history#wykres"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg><span>Wykresy</span></a><a class="it" href="/history#dachy"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12 12 4l10 8"/><path d="M5 10v10h14V10"/><path d="M8 14h8M8 17h8"/></svg><span>Dachy</span></a><a class="it" href="/history#mppt"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1"/><path d="M3 10h18M9 4v12M15 4v12M12 16v4M8 20h8"/></svg><span>Inwertery i panele</span></a><a class="it" href="/history#tabele"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg><span>Historia</span></a><div class="grp">Urządzenie</div><a class="it" href="/sd"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h7l4 4v13a1 1 0 0 1-1 1H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M10 7v3M13 7v3M16 8v2"/></svg><span>Karta SD</span></a><a class="it" href="/fusion/settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg><span>Ustawienia</span></a><a class="it" href="/fusion/secloud"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura SolarEdge</span></a><a class="it" href="/fusion/energa"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h3M13 16l3-4"/></svg><span>Licznik Energa</span></a><a class="it" href="/fusion/tuya"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura Tuya</span></a><a class="it" href="/fusion/update"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 17v3h16v-3"/></svg><span>Aktualizacja z GitHuba</span></a><a class="it" href="/?opendtu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11a7 7 0 0 1 14 0"/><path d="M8.5 11a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="11" r="1"/><path d="M12 12v9"/></svg><span>OpenDTU</span></a><div class="foot">OpenDTU Fusion v2<span id="sideVer"></span><br><span id="sideSt">dane lokalne, bez chmury</span><span class="cred">Przygotował Okty z materiałów dostępnych na GitHub</span></div></aside><div class="scrim" id="scrim"></div><div class="content"><div class="top"><button class="burger" id="burger" aria-label="Otwórz menu" aria-controls="side" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1>Ustawienia falowników</h1><div class="t" id="now"></div></div>
++<div class="app"><aside class="side" id="side" aria-label="Menu"><div class="brand"><div class="mk"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></div><div><b>Fusion</b><small>Hoymiles + SolarEdge</small></div></div><div class="grp">Instalacja</div><a class="it" href="/history"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/></svg><span>Pulpit</span></a><a class="it" href="/history#wykres"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg><span>Wykresy</span></a><a class="it" href="/history#dachy"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12 12 4l10 8"/><path d="M5 10v10h14V10"/><path d="M8 14h8M8 17h8"/></svg><span>Dachy</span></a><a class="it" href="/history#mppt"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1"/><path d="M3 10h18M9 4v12M15 4v12M12 16v4M8 20h8"/></svg><span>Inwertery i panele</span></a><a class="it" href="/history#tabele"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg><span>Historia</span></a><div class="grp">Urządzenie</div><a class="it" href="/sd"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h7l4 4v13a1 1 0 0 1-1 1H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M10 7v3M13 7v3M16 8v2"/></svg><span>Karta SD</span></a><a class="it" href="/fusion/settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg><span>Ustawienia</span></a><a class="it" href="/fusion/secloud"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura SolarEdge</span></a><a class="it" href="/fusion/energa"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h3M13 16l3-4"/></svg><span>Licznik Energa</span></a><a class="it" href="/fusion/tuya"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura Tuya</span></a><a class="it" href="/fusion/update"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 17v3h16v-3"/></svg><span>Aktualizacja z GitHuba</span></a><a class="it" href="/fusion/diag"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l2-5 4 10 2-5h6"/></svg><span>Diagnostyka</span></a><a class="it" href="/?opendtu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11a7 7 0 0 1 14 0"/><path d="M8.5 11a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="11" r="1"/><path d="M12 12v9"/></svg><span>OpenDTU</span></a><div class="foot">OpenDTU Fusion v2<span id="sideVer"></span><br><span id="sideSt">dane lokalne, bez chmury</span><span class="cred">Przygotował Okty z materiałów dostępnych na GitHub</span></div></aside><div class="scrim" id="scrim"></div><div class="content"><div class="top"><button class="burger" id="burger" aria-label="Otwórz menu" aria-controls="side" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1>Ustawienia falowników</h1><div class="t" id="now"></div></div>
+ <main>
+ 
+ <section>
+@@ -577,7 +577,7 @@ table.ot tr.grp td{background:var(--bg);font-weight:600;color:var(--mu);font-siz
+ </style>
+ </head>
+ <body>
+-<div class="app"><aside class="side" id="side" aria-label="Menu"><div class="brand"><div class="mk"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></div><div><b>Fusion</b><small>Hoymiles + SolarEdge</small></div></div><div class="grp">Instalacja</div><a class="it" href="/history"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/></svg><span>Pulpit</span></a><a class="it" href="/history#wykres"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg><span>Wykresy</span></a><a class="it" href="/history#dachy"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12 12 4l10 8"/><path d="M5 10v10h14V10"/><path d="M8 14h8M8 17h8"/></svg><span>Dachy</span></a><a class="it" href="/history#mppt"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1"/><path d="M3 10h18M9 4v12M15 4v12M12 16v4M8 20h8"/></svg><span>Inwertery i panele</span></a><a class="it" href="/history#tabele"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg><span>Historia</span></a><div class="grp">Urządzenie</div><a class="it" href="/sd"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h7l4 4v13a1 1 0 0 1-1 1H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M10 7v3M13 7v3M16 8v2"/></svg><span>Karta SD</span></a><a class="it" href="/fusion/settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg><span>Ustawienia</span></a><a class="it" href="/fusion/secloud"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura SolarEdge</span></a><a class="it" href="/fusion/energa"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h3M13 16l3-4"/></svg><span>Licznik Energa</span></a><a class="it" href="/fusion/tuya"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura Tuya</span></a><a class="it" href="/fusion/update"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 17v3h16v-3"/></svg><span>Aktualizacja z GitHuba</span></a><a class="it" href="/?opendtu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11a7 7 0 0 1 14 0"/><path d="M8.5 11a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="11" r="1"/><path d="M12 12v9"/></svg><span>OpenDTU</span></a><div class="foot">OpenDTU Fusion v2<span id="sideVer"></span><br><span id="sideSt">dane lokalne, bez chmury</span><span class="cred">Przygotował Okty z materiałów dostępnych na GitHub</span></div></aside><div class="scrim" id="scrim"></div><div class="content"><div class="top"><button class="burger" id="burger" aria-label="Otwórz menu" aria-controls="side" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1>Aktualizacja z GitHuba</h1><div class="t" id="now"></div></div>
++<div class="app"><aside class="side" id="side" aria-label="Menu"><div class="brand"><div class="mk"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></div><div><b>Fusion</b><small>Hoymiles + SolarEdge</small></div></div><div class="grp">Instalacja</div><a class="it" href="/history"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/></svg><span>Pulpit</span></a><a class="it" href="/history#wykres"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg><span>Wykresy</span></a><a class="it" href="/history#dachy"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12 12 4l10 8"/><path d="M5 10v10h14V10"/><path d="M8 14h8M8 17h8"/></svg><span>Dachy</span></a><a class="it" href="/history#mppt"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1"/><path d="M3 10h18M9 4v12M15 4v12M12 16v4M8 20h8"/></svg><span>Inwertery i panele</span></a><a class="it" href="/history#tabele"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg><span>Historia</span></a><div class="grp">Urządzenie</div><a class="it" href="/sd"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h7l4 4v13a1 1 0 0 1-1 1H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M10 7v3M13 7v3M16 8v2"/></svg><span>Karta SD</span></a><a class="it" href="/fusion/settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg><span>Ustawienia</span></a><a class="it" href="/fusion/secloud"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura SolarEdge</span></a><a class="it" href="/fusion/energa"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h3M13 16l3-4"/></svg><span>Licznik Energa</span></a><a class="it" href="/fusion/tuya"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura Tuya</span></a><a class="it" href="/fusion/update"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 17v3h16v-3"/></svg><span>Aktualizacja z GitHuba</span></a><a class="it" href="/fusion/diag"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l2-5 4 10 2-5h6"/></svg><span>Diagnostyka</span></a><a class="it" href="/?opendtu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11a7 7 0 0 1 14 0"/><path d="M8.5 11a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="11" r="1"/><path d="M12 12v9"/></svg><span>OpenDTU</span></a><div class="foot">OpenDTU Fusion v2<span id="sideVer"></span><br><span id="sideSt">dane lokalne, bez chmury</span><span class="cred">Przygotował Okty z materiałów dostępnych na GitHub</span></div></aside><div class="scrim" id="scrim"></div><div class="content"><div class="top"><button class="burger" id="burger" aria-label="Otwórz menu" aria-controls="side" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1>Aktualizacja z GitHuba</h1><div class="t" id="now"></div></div>
+ <main>
+ <section>
+   <h3>Zainstalowana wersja</h3>
+@@ -756,7 +756,7 @@ table.ot tr.grp td{background:var(--bg);font-weight:600;color:var(--mu);font-siz
+ </style>
+ </head>
+ <body>
+-<div class="app"><aside class="side" id="side" aria-label="Menu"><div class="brand"><div class="mk"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></div><div><b>Fusion</b><small>Hoymiles + SolarEdge</small></div></div><div class="grp">Instalacja</div><a class="it" href="/history"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/></svg><span>Pulpit</span></a><a class="it" href="/history#wykres"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg><span>Wykresy</span></a><a class="it" href="/history#dachy"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12 12 4l10 8"/><path d="M5 10v10h14V10"/><path d="M8 14h8M8 17h8"/></svg><span>Dachy</span></a><a class="it" href="/history#mppt"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1"/><path d="M3 10h18M9 4v12M15 4v12M12 16v4M8 20h8"/></svg><span>Inwertery i panele</span></a><a class="it" href="/history#tabele"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg><span>Historia</span></a><div class="grp">Urządzenie</div><a class="it" href="/sd"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h7l4 4v13a1 1 0 0 1-1 1H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M10 7v3M13 7v3M16 8v2"/></svg><span>Karta SD</span></a><a class="it" href="/fusion/settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg><span>Ustawienia</span></a><a class="it" href="/fusion/secloud"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura SolarEdge</span></a><a class="it" href="/fusion/energa"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h3M13 16l3-4"/></svg><span>Licznik Energa</span></a><a class="it" href="/fusion/tuya"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura Tuya</span></a><a class="it" href="/fusion/update"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 17v3h16v-3"/></svg><span>Aktualizacja z GitHuba</span></a><a class="it" href="/?opendtu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11a7 7 0 0 1 14 0"/><path d="M8.5 11a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="11" r="1"/><path d="M12 12v9"/></svg><span>OpenDTU</span></a><div class="foot">OpenDTU Fusion v2<span id="sideVer"></span><br><span id="sideSt">dane lokalne, bez chmury</span><span class="cred">Przygotował Okty z materiałów dostępnych na GitHub</span></div></aside><div class="scrim" id="scrim"></div><div class="content"><div class="top"><button class="burger" id="burger" aria-label="Otwórz menu" aria-controls="side" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1>Chmura Tuya</h1><div class="t" id="now"></div></div>
++<div class="app"><aside class="side" id="side" aria-label="Menu"><div class="brand"><div class="mk"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></div><div><b>Fusion</b><small>Hoymiles + SolarEdge</small></div></div><div class="grp">Instalacja</div><a class="it" href="/history"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/></svg><span>Pulpit</span></a><a class="it" href="/history#wykres"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg><span>Wykresy</span></a><a class="it" href="/history#dachy"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12 12 4l10 8"/><path d="M5 10v10h14V10"/><path d="M8 14h8M8 17h8"/></svg><span>Dachy</span></a><a class="it" href="/history#mppt"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1"/><path d="M3 10h18M9 4v12M15 4v12M12 16v4M8 20h8"/></svg><span>Inwertery i panele</span></a><a class="it" href="/history#tabele"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg><span>Historia</span></a><div class="grp">Urządzenie</div><a class="it" href="/sd"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h7l4 4v13a1 1 0 0 1-1 1H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M10 7v3M13 7v3M16 8v2"/></svg><span>Karta SD</span></a><a class="it" href="/fusion/settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg><span>Ustawienia</span></a><a class="it" href="/fusion/secloud"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura SolarEdge</span></a><a class="it" href="/fusion/energa"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h3M13 16l3-4"/></svg><span>Licznik Energa</span></a><a class="it" href="/fusion/tuya"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura Tuya</span></a><a class="it" href="/fusion/update"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 17v3h16v-3"/></svg><span>Aktualizacja z GitHuba</span></a><a class="it" href="/fusion/diag"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l2-5 4 10 2-5h6"/></svg><span>Diagnostyka</span></a><a class="it" href="/?opendtu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11a7 7 0 0 1 14 0"/><path d="M8.5 11a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="11" r="1"/><path d="M12 12v9"/></svg><span>OpenDTU</span></a><div class="foot">OpenDTU Fusion v2<span id="sideVer"></span><br><span id="sideSt">dane lokalne, bez chmury</span><span class="cred">Przygotował Okty z materiałów dostępnych na GitHub</span></div></aside><div class="scrim" id="scrim"></div><div class="content"><div class="top"><button class="burger" id="burger" aria-label="Otwórz menu" aria-controls="side" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1>Chmura Tuya</h1><div class="t" id="now"></div></div>
+ <main>
+ <section>
+   <h3>Połączenie z chmurą Tuya</h3>
+@@ -935,7 +935,7 @@ table.ot tr.grp td{background:var(--bg);font-weight:600;color:var(--mu);font-siz
+ </style>
+ </head>
+ <body>
+-<div class="app"><aside class="side" id="side" aria-label="Menu"><div class="brand"><div class="mk"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></div><div><b>Fusion</b><small>Hoymiles + SolarEdge</small></div></div><div class="grp">Instalacja</div><a class="it" href="/history"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/></svg><span>Pulpit</span></a><a class="it" href="/history#wykres"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg><span>Wykresy</span></a><a class="it" href="/history#dachy"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12 12 4l10 8"/><path d="M5 10v10h14V10"/><path d="M8 14h8M8 17h8"/></svg><span>Dachy</span></a><a class="it" href="/history#mppt"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1"/><path d="M3 10h18M9 4v12M15 4v12M12 16v4M8 20h8"/></svg><span>Inwertery i panele</span></a><a class="it" href="/history#tabele"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg><span>Historia</span></a><div class="grp">Urządzenie</div><a class="it" href="/sd"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h7l4 4v13a1 1 0 0 1-1 1H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M10 7v3M13 7v3M16 8v2"/></svg><span>Karta SD</span></a><a class="it" href="/fusion/settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg><span>Ustawienia</span></a><a class="it" href="/fusion/secloud"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura SolarEdge</span></a><a class="it" href="/fusion/energa"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h3M13 16l3-4"/></svg><span>Licznik Energa</span></a><a class="it" href="/fusion/tuya"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura Tuya</span></a><a class="it" href="/fusion/pvoutput"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 14l3-3 3 2 5-6"/><circle cx="18" cy="7" r="1.5"/></svg><span>PVOutput</span></a><a class="it" href="/fusion/update"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 17v3h16v-3"/></svg><span>Aktualizacja z GitHuba</span></a><a class="it" href="/?opendtu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11a7 7 0 0 1 14 0"/><path d="M8.5 11a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="11" r="1"/><path d="M12 12v9"/></svg><span>OpenDTU</span></a><div class="foot">OpenDTU Fusion v2<span id="sideVer"></span><br><span id="sideSt">dane lokalne, bez chmury</span><span class="cred">Przygotował Okty z materiałów dostępnych na GitHub</span></div></aside><div class="scrim" id="scrim"></div><div class="content"><div class="top"><button class="burger" id="burger" aria-label="Otwórz menu" aria-controls="side" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1>PVOutput</h1><div class="t" id="now"></div></div>
++<div class="app"><aside class="side" id="side" aria-label="Menu"><div class="brand"><div class="mk"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></div><div><b>Fusion</b><small>Hoymiles + SolarEdge</small></div></div><div class="grp">Instalacja</div><a class="it" href="/history"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/></svg><span>Pulpit</span></a><a class="it" href="/history#wykres"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg><span>Wykresy</span></a><a class="it" href="/history#dachy"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12 12 4l10 8"/><path d="M5 10v10h14V10"/><path d="M8 14h8M8 17h8"/></svg><span>Dachy</span></a><a class="it" href="/history#mppt"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1"/><path d="M3 10h18M9 4v12M15 4v12M12 16v4M8 20h8"/></svg><span>Inwertery i panele</span></a><a class="it" href="/history#tabele"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg><span>Historia</span></a><div class="grp">Urządzenie</div><a class="it" href="/sd"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h7l4 4v13a1 1 0 0 1-1 1H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M10 7v3M13 7v3M16 8v2"/></svg><span>Karta SD</span></a><a class="it" href="/fusion/settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg><span>Ustawienia</span></a><a class="it" href="/fusion/secloud"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura SolarEdge</span></a><a class="it" href="/fusion/energa"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h3M13 16l3-4"/></svg><span>Licznik Energa</span></a><a class="it" href="/fusion/tuya"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura Tuya</span></a><a class="it" href="/fusion/pvoutput"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 14l3-3 3 2 5-6"/><circle cx="18" cy="7" r="1.5"/></svg><span>PVOutput</span></a><a class="it" href="/fusion/update"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 17v3h16v-3"/></svg><span>Aktualizacja z GitHuba</span></a><a class="it" href="/fusion/diag"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l2-5 4 10 2-5h6"/></svg><span>Diagnostyka</span></a><a class="it" href="/?opendtu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11a7 7 0 0 1 14 0"/><path d="M8.5 11a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="11" r="1"/><path d="M12 12v9"/></svg><span>OpenDTU</span></a><div class="foot">OpenDTU Fusion v2<span id="sideVer"></span><br><span id="sideSt">dane lokalne, bez chmury</span><span class="cred">Przygotował Okty z materiałów dostępnych na GitHub</span></div></aside><div class="scrim" id="scrim"></div><div class="content"><div class="top"><button class="burger" id="burger" aria-label="Otwórz menu" aria-controls="side" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1>PVOutput</h1><div class="t" id="now"></div></div>
+ <main>
+ <section>
+   <h3>Wysyłanie do PVOutput.org</h3>
+@@ -1105,7 +1105,7 @@ table.ot tr.grp td{background:var(--bg);font-weight:600;color:var(--mu);font-siz
+ </style>
+ </head>
+ <body>
+-<div class="app"><aside class="side" id="side" aria-label="Menu"><div class="brand"><div class="mk"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></div><div><b>Fusion</b><small>Hoymiles + SolarEdge</small></div></div><div class="grp">Instalacja</div><a class="it" href="/history"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/></svg><span>Pulpit</span></a><a class="it" href="/history#wykres"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg><span>Wykresy</span></a><a class="it" href="/history#dachy"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12 12 4l10 8"/><path d="M5 10v10h14V10"/><path d="M8 14h8M8 17h8"/></svg><span>Dachy</span></a><a class="it" href="/history#mppt"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1"/><path d="M3 10h18M9 4v12M15 4v12M12 16v4M8 20h8"/></svg><span>Inwertery i panele</span></a><a class="it" href="/history#tabele"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg><span>Historia</span></a><div class="grp">Urządzenie</div><a class="it" href="/sd"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h7l4 4v13a1 1 0 0 1-1 1H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M10 7v3M13 7v3M16 8v2"/></svg><span>Karta SD</span></a><a class="it" href="/fusion/settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg><span>Ustawienia</span></a><a class="it" href="/fusion/secloud"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura SolarEdge</span></a><a class="it" href="/fusion/energa"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h3M13 16l3-4"/></svg><span>Licznik Energa</span></a><a class="it" href="/fusion/tuya"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura Tuya</span></a><a class="it" href="/fusion/update"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 17v3h16v-3"/></svg><span>Aktualizacja z GitHuba</span></a><a class="it" href="/?opendtu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11a7 7 0 0 1 14 0"/><path d="M8.5 11a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="11" r="1"/><path d="M12 12v9"/></svg><span>OpenDTU</span></a><div class="foot">OpenDTU Fusion v2<span id="sideVer"></span><br><span id="sideSt">dane lokalne, bez chmury</span><span class="cred">Przygotował Okty z materiałów dostępnych na GitHub</span></div></aside><div class="scrim" id="scrim"></div><div class="content"><div class="top"><button class="burger" id="burger" aria-label="Otwórz menu" aria-controls="side" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1>Chmura SolarEdge</h1><div class="t" id="now"></div></div>
++<div class="app"><aside class="side" id="side" aria-label="Menu"><div class="brand"><div class="mk"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></div><div><b>Fusion</b><small>Hoymiles + SolarEdge</small></div></div><div class="grp">Instalacja</div><a class="it" href="/history"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/></svg><span>Pulpit</span></a><a class="it" href="/history#wykres"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg><span>Wykresy</span></a><a class="it" href="/history#dachy"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12 12 4l10 8"/><path d="M5 10v10h14V10"/><path d="M8 14h8M8 17h8"/></svg><span>Dachy</span></a><a class="it" href="/history#mppt"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1"/><path d="M3 10h18M9 4v12M15 4v12M12 16v4M8 20h8"/></svg><span>Inwertery i panele</span></a><a class="it" href="/history#tabele"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg><span>Historia</span></a><div class="grp">Urządzenie</div><a class="it" href="/sd"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h7l4 4v13a1 1 0 0 1-1 1H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M10 7v3M13 7v3M16 8v2"/></svg><span>Karta SD</span></a><a class="it" href="/fusion/settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg><span>Ustawienia</span></a><a class="it" href="/fusion/secloud"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura SolarEdge</span></a><a class="it" href="/fusion/energa"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h3M13 16l3-4"/></svg><span>Licznik Energa</span></a><a class="it" href="/fusion/tuya"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura Tuya</span></a><a class="it" href="/fusion/update"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 17v3h16v-3"/></svg><span>Aktualizacja z GitHuba</span></a><a class="it" href="/fusion/diag"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l2-5 4 10 2-5h6"/></svg><span>Diagnostyka</span></a><a class="it" href="/?opendtu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11a7 7 0 0 1 14 0"/><path d="M8.5 11a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="11" r="1"/><path d="M12 12v9"/></svg><span>OpenDTU</span></a><div class="foot">OpenDTU Fusion v2<span id="sideVer"></span><br><span id="sideSt">dane lokalne, bez chmury</span><span class="cred">Przygotował Okty z materiałów dostępnych na GitHub</span></div></aside><div class="scrim" id="scrim"></div><div class="content"><div class="top"><button class="burger" id="burger" aria-label="Otwórz menu" aria-controls="side" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1>Chmura SolarEdge</h1><div class="t" id="now"></div></div>
+ <main>
+ <section>
+   <h3>Połączenie z portalem SolarEdge</h3>
+@@ -1278,7 +1278,7 @@ table.ot tr.grp td{background:var(--bg);font-weight:600;color:var(--mu);font-siz
+ </style>
+ </head>
+ <body>
+-<div class="app"><aside class="side" id="side" aria-label="Menu"><div class="brand"><div class="mk"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></div><div><b>Fusion</b><small>Hoymiles + SolarEdge</small></div></div><div class="grp">Instalacja</div><a class="it" href="/history"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/></svg><span>Pulpit</span></a><a class="it" href="/history#wykres"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg><span>Wykresy</span></a><a class="it" href="/history#dachy"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12 12 4l10 8"/><path d="M5 10v10h14V10"/><path d="M8 14h8M8 17h8"/></svg><span>Dachy</span></a><a class="it" href="/history#mppt"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1"/><path d="M3 10h18M9 4v12M15 4v12M12 16v4M8 20h8"/></svg><span>Inwertery i panele</span></a><a class="it" href="/history#tabele"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg><span>Historia</span></a><div class="grp">Urządzenie</div><a class="it" href="/sd"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h7l4 4v13a1 1 0 0 1-1 1H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M10 7v3M13 7v3M16 8v2"/></svg><span>Karta SD</span></a><a class="it" href="/fusion/settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg><span>Ustawienia</span></a><a class="it" href="/fusion/secloud"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura SolarEdge</span></a><a class="it" href="/fusion/energa"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h3M13 16l3-4"/></svg><span>Licznik Energa</span></a><a class="it" href="/fusion/tuya"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura Tuya</span></a><a class="it" href="/fusion/update"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 17v3h16v-3"/></svg><span>Aktualizacja z GitHuba</span></a><a class="it" href="/?opendtu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11a7 7 0 0 1 14 0"/><path d="M8.5 11a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="11" r="1"/><path d="M12 12v9"/></svg><span>OpenDTU</span></a><div class="foot">OpenDTU Fusion v2<span id="sideVer"></span><br><span id="sideSt">dane lokalne, bez chmury</span><span class="cred">Przygotował Okty z materiałów dostępnych na GitHub</span></div></aside><div class="scrim" id="scrim"></div><div class="content"><div class="top"><button class="burger" id="burger" aria-label="Otwórz menu" aria-controls="side" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1>Licznik Energa</h1><div class="t" id="now"></div></div>
++<div class="app"><aside class="side" id="side" aria-label="Menu"><div class="brand"><div class="mk"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></div><div><b>Fusion</b><small>Hoymiles + SolarEdge</small></div></div><div class="grp">Instalacja</div><a class="it" href="/history"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/></svg><span>Pulpit</span></a><a class="it" href="/history#wykres"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg><span>Wykresy</span></a><a class="it" href="/history#dachy"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12 12 4l10 8"/><path d="M5 10v10h14V10"/><path d="M8 14h8M8 17h8"/></svg><span>Dachy</span></a><a class="it" href="/history#mppt"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1"/><path d="M3 10h18M9 4v12M15 4v12M12 16v4M8 20h8"/></svg><span>Inwertery i panele</span></a><a class="it" href="/history#tabele"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg><span>Historia</span></a><div class="grp">Urządzenie</div><a class="it" href="/sd"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h7l4 4v13a1 1 0 0 1-1 1H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M10 7v3M13 7v3M16 8v2"/></svg><span>Karta SD</span></a><a class="it" href="/fusion/settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg><span>Ustawienia</span></a><a class="it" href="/fusion/secloud"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura SolarEdge</span></a><a class="it" href="/fusion/energa"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h3M13 16l3-4"/></svg><span>Licznik Energa</span></a><a class="it" href="/fusion/tuya"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura Tuya</span></a><a class="it" href="/fusion/update"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 17v3h16v-3"/></svg><span>Aktualizacja z GitHuba</span></a><a class="it" href="/fusion/diag"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l2-5 4 10 2-5h6"/></svg><span>Diagnostyka</span></a><a class="it" href="/?opendtu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11a7 7 0 0 1 14 0"/><path d="M8.5 11a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="11" r="1"/><path d="M12 12v9"/></svg><span>OpenDTU</span></a><div class="foot">OpenDTU Fusion v2<span id="sideVer"></span><br><span id="sideSt">dane lokalne, bez chmury</span><span class="cred">Przygotował Okty z materiałów dostępnych na GitHub</span></div></aside><div class="scrim" id="scrim"></div><div class="content"><div class="top"><button class="burger" id="burger" aria-label="Otwórz menu" aria-controls="side" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1>Licznik Energa</h1><div class="t" id="now"></div></div>
+ <main>
+ <section>
+   <h3>Licznik Energa · Mój Licznik</h3>
+diff --git a/include/FusionUpdate.h b/include/FusionUpdate.h
+index 5abf6f2..8a5f34e 100644
+--- a/include/FusionUpdate.h
++++ b/include/FusionUpdate.h
+@@ -33,6 +33,7 @@ public:
+     bool requestCheck();   // async
+     bool requestInstall(); // async, requires a found release
+     bool updateAvailable();
++    bool busy() const { return _busy; }
+ 
+ private:
+     void loop();
+diff --git a/include/HistoryPage.h b/include/HistoryPage.h
+index 109a6b0..190f6a6 100644
+--- a/include/HistoryPage.h
++++ b/include/HistoryPage.h
+@@ -278,7 +278,7 @@ section.chart{overflow:visible}
+ </style>
+ </head>
+ <body>
+-<div class="app"><aside class="side" id="side" aria-label="Menu"><div class="brand"><div class="mk"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></div><div><b>Fusion</b><small>Hoymiles + SolarEdge</small></div></div><div class="grp">Instalacja</div><a class="it" href="/history"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/></svg><span>Pulpit</span></a><a class="it" href="/history#wykres"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg><span>Wykresy</span></a><a class="it" href="/history#dachy"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12 12 4l10 8"/><path d="M5 10v10h14V10"/><path d="M8 14h8M8 17h8"/></svg><span>Dachy</span></a><a class="it" href="/history#mppt"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1"/><path d="M3 10h18M9 4v12M15 4v12M12 16v4M8 20h8"/></svg><span>Inwertery i panele</span></a><a class="it" href="/history#tabele"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg><span>Historia</span></a><div class="grp">Urządzenie</div><a class="it" href="/sd"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h7l4 4v13a1 1 0 0 1-1 1H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M10 7v3M13 7v3M16 8v2"/></svg><span>Karta SD</span></a><a class="it" href="/fusion/settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg><span>Ustawienia</span></a><a class="it" href="/fusion/secloud"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura SolarEdge</span></a><a class="it" href="/fusion/energa"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h3M13 16l3-4"/></svg><span>Licznik Energa</span></a><a class="it" href="/fusion/tuya"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura Tuya</span></a><a class="it" href="/fusion/pvoutput"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 14l3-3 3 2 5-6"/><circle cx="18" cy="7" r="1.5"/></svg><span>PVOutput</span></a><a class="it" href="/fusion/update"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 17v3h16v-3"/></svg><span>Aktualizacja z GitHuba</span></a><a class="it" href="/?opendtu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11a7 7 0 0 1 14 0"/><path d="M8.5 11a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="11" r="1"/><path d="M12 12v9"/></svg><span>OpenDTU</span></a><div class="foot">OpenDTU Fusion v2<span id="sideVer"></span><br><span id="sideSt">dane lokalne, bez chmury</span><span class="cred">Przygotował Okty z materiałów dostępnych na GitHub</span></div></aside><div class="scrim" id="scrim"></div><div class="content"><div class="top"><button class="burger" id="burger" aria-label="Otwórz menu" aria-controls="side" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1>Mój dom</h1><div class="t" id="now"></div></div>
++<div class="app"><aside class="side" id="side" aria-label="Menu"><div class="brand"><div class="mk"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></div><div><b>Fusion</b><small>Hoymiles + SolarEdge</small></div></div><div class="grp">Instalacja</div><a class="it" href="/history"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/></svg><span>Pulpit</span></a><a class="it" href="/history#wykres"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg><span>Wykresy</span></a><a class="it" href="/history#dachy"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12 12 4l10 8"/><path d="M5 10v10h14V10"/><path d="M8 14h8M8 17h8"/></svg><span>Dachy</span></a><a class="it" href="/history#mppt"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1"/><path d="M3 10h18M9 4v12M15 4v12M12 16v4M8 20h8"/></svg><span>Inwertery i panele</span></a><a class="it" href="/history#tabele"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg><span>Historia</span></a><div class="grp">Urządzenie</div><a class="it" href="/sd"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h7l4 4v13a1 1 0 0 1-1 1H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M10 7v3M13 7v3M16 8v2"/></svg><span>Karta SD</span></a><a class="it" href="/fusion/settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg><span>Ustawienia</span></a><a class="it" href="/fusion/secloud"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura SolarEdge</span></a><a class="it" href="/fusion/energa"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h3M13 16l3-4"/></svg><span>Licznik Energa</span></a><a class="it" href="/fusion/tuya"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1-.5 7.5z"/></svg><span>Chmura Tuya</span></a><a class="it" href="/fusion/pvoutput"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 14l3-3 3 2 5-6"/><circle cx="18" cy="7" r="1.5"/></svg><span>PVOutput</span></a><a class="it" href="/fusion/update"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 17v3h16v-3"/></svg><span>Aktualizacja z GitHuba</span></a><a class="it" href="/fusion/diag"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l2-5 4 10 2-5h6"/></svg><span>Diagnostyka</span></a><a class="it" href="/?opendtu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11a7 7 0 0 1 14 0"/><path d="M8.5 11a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="11" r="1"/><path d="M12 12v9"/></svg><span>OpenDTU</span></a><div class="foot">OpenDTU Fusion v2<span id="sideVer"></span><br><span id="sideSt">dane lokalne, bez chmury</span><span class="cred">Przygotował Okty z materiałów dostępnych na GitHub</span></div></aside><div class="scrim" id="scrim"></div><div class="content"><div class="top"><button class="burger" id="burger" aria-label="Otwórz menu" aria-controls="side" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1>Mój dom</h1><div class="t" id="now"></div></div>
+ <main class="dash">
+   <div class="hero night" id="hero">
+     <svg class="scene" viewBox="0 0 800 260" preserveAspectRatio="xMinYMax slice" aria-hidden="true">
+diff --git a/src/FusionDiag.cpp b/src/FusionDiag.cpp
+new file mode 100644
+index 0000000..4ea2a39
+--- /dev/null
++++ b/src/FusionDiag.cpp
+@@ -0,0 +1,368 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include "FusionDiag.h"
++#include "RestartHelper.h"
++#include "FusionUpdate.h"
++#include "defaults.h"
++#include <LittleFS.h>
++#include <WiFi.h>
++#include <esp_heap_caps.h>
++#include <esp_log.h>
++#include <esp_system.h>
++#include <freertos/FreeRTOS.h>
++#include <freertos/task.h>
++#include <lwip/sockets.h>
++
++#undef TAG
++static const char* TAG = "diag";
++
++FusionDiagClass FusionDiag;
++
++#define DIAG_BIN "/fusion_diag.bin"
++#define DIAG_TXT "/fusion_diag.txt"
++#define DIAG_MAGIC 0x31474446UL // "FDG1"
++#define DIAG_RING 288 // 24 h of 5-minute samples
++#define DIAG_SAMPLE_MS (5UL * 60 * 1000)
++#define DIAG_SAVE_MS (30UL * 60 * 1000)
++#define DIAG_PING_MS (2UL * 60 * 1000)
++#define DIAG_PING_TIMEOUT_S 10
++#define DIAG_PING_FAILS 3 // in a row -> restart
++#define DIAG_MIN_UPTIME_S (30UL * 60) // no self-healing restart in the first 30 minutes
++#define DIAG_LOW_FREE (16 * 1024) // internal RAM
++#define DIAG_LOW_BLOCK (8 * 1024)
++#define DIAG_LOW_MINUTES 3
++#define DIAG_NIGHT_HOUR 3
++#define DIAG_NIGHT_MIN 30
++#define DIAG_NIGHT_UPTIME_S (20UL * 3600)
++#define DIAG_TXT_MAX 6144
++
++static const char* resetText(esp_reset_reason_t r)
++{
++    switch (r) {
++    case ESP_RST_POWERON: return "włączenie zasilania";
++    case ESP_RST_EXT: return "reset zewnętrzny";
++    case ESP_RST_SW: return "restart programowy";
++    case ESP_RST_PANIC: return "błąd programu (panic)";
++    case ESP_RST_INT_WDT: return "watchdog przerwań";
++    case ESP_RST_TASK_WDT: return "watchdog zadań (zawieszenie)";
++    case ESP_RST_WDT: return "watchdog";
++    case ESP_RST_DEEPSLEEP: return "restart przez uśpienie";
++    case ESP_RST_BROWNOUT: return "spadek napięcia zasilania";
++    case ESP_RST_SDIO: return "SDIO";
++    default: return "nieznana";
++    }
++}
++
++void FusionDiagClass::init(Scheduler& scheduler)
++{
++    _ring = static_cast<FusionDiagSample*>(heap_caps_calloc(DIAG_RING, sizeof(FusionDiagSample), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
++    if (!_ring) _ring = static_cast<FusionDiagSample*>(calloc(DIAG_RING, sizeof(FusionDiagSample)));
++    load();
++
++    String ev = "start, przyczyna: ";
++    ev += resetText(esp_reset_reason());
++    if (_count > 0 && _ring) {
++        const FusionDiagSample& last = _ring[(_head + DIAG_RING - 1) % DIAG_RING];
++        char b[96];
++        snprintf(b, sizeof(b), "; poprzednio działał ok. %.1f h, ostatni pomiar: RAM %lu KB, blok %lu KB",
++            last.uptime / 3600.0f, (unsigned long)(last.heapFree / 1024), (unsigned long)(last.heapBlock / 1024));
++        ev += b;
++    }
++    event(ev);
++
++    _lastLoopMs = millis();
++    _lastSampleMs = millis() - DIAG_SAMPLE_MS + 60000; // first sample after 1 minute
++    _lastSaveMs = millis();
++
++    scheduler.addTask(_loopTask);
++    _loopTask.setCallback(std::bind(&FusionDiagClass::loop, this));
++    _loopTask.setIterations(TASK_FOREVER);
++    _loopTask.setInterval(TASK_SECOND);
++    _loopTask.enable();
++
++    xTaskCreatePinnedToCore(pingTaskEntry, "fusion_diag", 4096, this, 1, nullptr, 0);
++}
++
++void FusionDiagClass::load()
++{
++    if (!_ring) return;
++    File f = LittleFS.open(DIAG_BIN, "r");
++    if (!f) return;
++    uint32_t magic = 0;
++    uint16_t count = 0, head = 0;
++    bool ok = f.read(reinterpret_cast<uint8_t*>(&magic), 4) == 4 && magic == DIAG_MAGIC
++        && f.read(reinterpret_cast<uint8_t*>(&count), 2) == 2 && f.read(reinterpret_cast<uint8_t*>(&head), 2) == 2
++        && count <= DIAG_RING && head < DIAG_RING;
++    if (ok) ok = f.read(reinterpret_cast<uint8_t*>(_ring), sizeof(FusionDiagSample) * DIAG_RING) == sizeof(FusionDiagSample) * DIAG_RING;
++    f.close();
++    if (ok) {
++        _count = count;
++        _head = head;
++    } else {
++        memset(_ring, 0, sizeof(FusionDiagSample) * DIAG_RING);
++    }
++}
++
++void FusionDiagClass::save()
++{
++    if (!_ring) return;
++    std::lock_guard<std::mutex> l(_mutex);
++    File f = LittleFS.open(DIAG_BIN, "w");
++    if (!f) return;
++    const uint32_t magic = DIAG_MAGIC;
++    f.write(reinterpret_cast<const uint8_t*>(&magic), 4);
++    f.write(reinterpret_cast<const uint8_t*>(&_count), 2);
++    f.write(reinterpret_cast<const uint8_t*>(&_head), 2);
++    f.write(reinterpret_cast<const uint8_t*>(_ring), sizeof(FusionDiagSample) * DIAG_RING);
++    f.close();
++}
++
++void FusionDiagClass::saveNow()
++{
++    takeSample();
++    save();
++}
++
++void FusionDiagClass::event(const String& text)
++{
++    char ts[24];
++    const time_t now = time(nullptr);
++    if (now > 1700000000) {
++        struct tm t;
++        localtime_r(&now, &t);
++        strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M", &t);
++    } else {
++        snprintf(ts, sizeof(ts), "+%lus", (unsigned long)(millis() / 1000));
++    }
++    ESP_LOGW(TAG, "%s %s", ts, text.c_str());
++
++    std::lock_guard<std::mutex> l(_mutex);
++    String keep;
++    File r = LittleFS.open(DIAG_TXT, "r");
++    if (r) {
++        if (r.size() > DIAG_TXT_MAX) {
++            r.seek(r.size() - DIAG_TXT_MAX / 2);
++            keep = r.readString();
++            const int nl = keep.indexOf('\n');
++            if (nl >= 0) keep.remove(0, nl + 1);
++        }
++        r.close();
++    }
++    File f = keep.length() ? LittleFS.open(DIAG_TXT, "w") : LittleFS.open(DIAG_TXT, "a");
++    if (!f) return;
++    if (keep.length()) f.print(keep);
++    f.print(ts);
++    f.print("  ");
++    f.println(text);
++    f.close();
++}
++
++void FusionDiagClass::takeSample()
++{
++    if (!_ring) return;
++    FusionDiagSample s = {};
++    s.time = static_cast<uint32_t>(time(nullptr));
++    s.uptime = millis() / 1000;
++    s.heapFree = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
++    s.heapBlock = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
++    s.psFree = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
++    const int p = _lastPing.load();
++    s.pingMs = p > 0 ? static_cast<uint16_t>(min(p, 65000)) : (p < 0 ? 0xFFFF : 0);
++    s.loopMaxMs = static_cast<uint16_t>(min<uint32_t>(_loopMaxMs, 65000));
++    s.tasks = static_cast<uint8_t>(min<UBaseType_t>(uxTaskGetNumberOfTasks(), 255));
++    s.rssi = WiFi.isConnected() ? static_cast<int8_t>(WiFi.RSSI()) : 0;
++    std::lock_guard<std::mutex> l(_mutex);
++    _ring[_head] = s;
++    _head = (_head + 1) % DIAG_RING;
++    if (_count < DIAG_RING) _count++;
++    _loopMaxMs = 0;
++}
++
++void FusionDiagClass::restartFor(const String& reason)
++{
++    if (_restarting) return;
++    if (FusionUpdate.busy()) return; // never in the middle of an update
++    _restarting = true;
++    _restartAt = millis();
++    _lastRestartReason = reason;
++    event("samoczynny restart: " + reason);
++    saveNow();
++    RestartHelper.triggerRestart();
++}
++
++void FusionDiagClass::loop()
++{
++    const uint32_t now = millis();
++    const uint32_t gap = now - _lastLoopMs;
++    _lastLoopMs = now;
++    if (gap > _loopMaxMs) _loopMaxMs = gap;
++    if (_restarting) return;
++
++    if (now - _lastSampleMs >= DIAG_SAMPLE_MS) {
++        _lastSampleMs = now;
++        takeSample();
++    }
++    if (now - _lastSaveMs >= DIAG_SAVE_MS) {
++        _lastSaveMs = now;
++        save();
++    }
++
++    const uint32_t up = now / 1000;
++
++    // internal RAM too low for several minutes (checked once a minute)
++    if (now - _lastHeapCheckMs >= 60000) {
++        _lastHeapCheckMs = now;
++        const uint32_t freeB = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
++        const uint32_t block = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
++        if (freeB < DIAG_LOW_FREE || block < DIAG_LOW_BLOCK) {
++            if (_lowHeapMin < 255) _lowHeapMin++;
++            if (_lowHeapMin == 1) {
++                char b[80];
++                snprintf(b, sizeof(b), "mało pamięci RAM: %lu KB wolne, blok %lu KB", (unsigned long)(freeB / 1024), (unsigned long)(block / 1024));
++                event(b);
++            }
++        } else {
++            _lowHeapMin = 0;
++        }
++        if (_lowHeapMin >= DIAG_LOW_MINUTES && up > DIAG_MIN_UPTIME_S) {
++            char b[80];
++            snprintf(b, sizeof(b), "za mało pamięci RAM (%lu KB wolne, blok %lu KB)", (unsigned long)(freeB / 1024), (unsigned long)(block / 1024));
++            restartFor(b);
++            return;
++        }
++    }
++
++    // the web server stopped answering
++    if (_wantRestart.load()) {
++        restartFor(_wantReason);
++        return;
++    }
++
++    // planned night restart: frees memory that slowly leaks over days
++    const time_t t = time(nullptr);
++    if (t > 1700000000) {
++        struct tm lt;
++        localtime_r(&t, &lt);
++        const bool window = lt.tm_hour == DIAG_NIGHT_HOUR && lt.tm_min >= DIAG_NIGHT_MIN && lt.tm_min < DIAG_NIGHT_MIN + 10;
++        if (!window) {
++            _nightDone = false;
++        } else if (!_nightDone && up > DIAG_NIGHT_UPTIME_S) {
++            _nightDone = true;
++            char b[64];
++            snprintf(b, sizeof(b), "nocny restart (działał %.1f h)", up / 3600.0f);
++            restartFor(b);
++        }
++    }
++}
++
++int FusionDiagClass::pingOnce()
++{
++    const int s = lwip_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
++    if (s < 0) return -2;
++    struct timeval tv;
++    tv.tv_sec = DIAG_PING_TIMEOUT_S;
++    tv.tv_usec = 0;
++    lwip_setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++    lwip_setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++    struct sockaddr_in a = {};
++    a.sin_family = AF_INET;
++    a.sin_port = htons(HTTP_PORT);
++    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++    const uint32_t t0 = millis();
++    if (lwip_connect(s, reinterpret_cast<struct sockaddr*>(&a), sizeof(a)) != 0) {
++        lwip_close(s);
++        return -2;
++    }
++    static const char req[] = "GET /api/fusion/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
++    int result = -1;
++    if (lwip_send(s, req, sizeof(req) - 1, 0) == static_cast<int>(sizeof(req) - 1)) {
++        char buf[64];
++        const int n = lwip_recv(s, buf, sizeof(buf) - 1, 0);
++        if (n > 0) {
++            buf[n] = 0;
++            if (strncmp(buf, "HTTP/1.", 7) == 0) result = max<int>(1, millis() - t0);
++        }
++    }
++    lwip_close(s);
++    return result;
++}
++
++void FusionDiagClass::pingTaskEntry(void* arg)
++{
++    static_cast<FusionDiagClass*>(arg)->pingTask();
++}
++
++void FusionDiagClass::pingTask()
++{
++    vTaskDelay(pdMS_TO_TICKS(3 * 60 * 1000)); // let everything start
++    for (;;) {
++        const int r = pingOnce();
++        _lastPing = r;
++        if (r > 0) {
++            _pingOk++;
++            _pingWorked = true;
++            _pingFailRow = 0;
++            if (!_restarting) _wantRestart = false; // answered again (e.g. after an update)
++        } else if (_pingWorked.load()) { // a self-test that never worked (no loopback) must not restart
++            _pingFail++;
++            const uint8_t row = _pingFailRow.load() + 1;
++            _pingFailRow = row;
++            if (row >= DIAG_PING_FAILS && millis() / 1000 > DIAG_MIN_UPTIME_S && !_wantRestart.load()) {
++                _wantReason = "strona nie odpowiada (" + String(row) + " próby po " + String(DIAG_PING_TIMEOUT_S) + " s)";
++                _wantRestart = true;
++            }
++        }
++        // the main loop itself hangs: restart from here
++        if (_wantRestart.load()) {
++            for (int i = 0; i < 90 && !_restarting; i++) vTaskDelay(pdMS_TO_TICKS(1000));
++            if (!_restarting && !FusionUpdate.busy()) {
++                event("samoczynny restart: " + _wantReason + ", główna pętla nie odpowiada");
++                esp_restart();
++            }
++        }
++        vTaskDelay(pdMS_TO_TICKS(DIAG_PING_MS));
++    }
++}
++
++void FusionDiagClass::toJson(JsonVariant root)
++{
++    root["uptime"] = millis() / 1000;
++    root["heap_free"] = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
++    root["heap_block"] = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
++    root["heap_min"] = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
++    root["ps_free"] = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
++    root["tasks"] = uxTaskGetNumberOfTasks();
++    root["rssi"] = WiFi.isConnected() ? WiFi.RSSI() : 0;
++    root["ping"] = _lastPing.load();
++    root["ping_ok"] = _pingOk.load();
++    root["ping_fail"] = _pingFail.load();
++    root["ping_works"] = _pingWorked.load();
++    root["loop_max"] = _loopMaxMs;
++    root["reset"] = resetText(esp_reset_reason());
++
++    // samples, oldest first: [time, uptime, heapFree, heapBlock, psFree, pingMs, loopMaxMs, tasks, rssi]
++    JsonArray arr = root["samples"].to<JsonArray>();
++    {
++        std::lock_guard<std::mutex> l(_mutex);
++        if (_ring) {
++            for (uint16_t i = 0; i < _count; i++) {
++                const FusionDiagSample& s = _ring[(_head + DIAG_RING - _count + i) % DIAG_RING];
++                JsonArray a = arr.add<JsonArray>();
++                a.add(s.time);
++                a.add(s.uptime);
++                a.add(s.heapFree);
++                a.add(s.heapBlock);
++                a.add(s.psFree);
++                a.add(s.pingMs == 0xFFFF ? -1 : static_cast<int>(s.pingMs));
++                a.add(s.loopMaxMs);
++                a.add(s.tasks);
++                a.add(s.rssi);
++            }
++        }
++    }
++    std::lock_guard<std::mutex> l(_mutex);
++    File f = LittleFS.open(DIAG_TXT, "r");
++    if (f) {
++        root["events"] = f.readString();
++        f.close();
++    }
++}
+diff --git a/src/WebApi_fusion.cpp b/src/WebApi_fusion.cpp
+index 662108a..454c12e 100644
+--- a/src/WebApi_fusion.cpp
++++ b/src/WebApi_fusion.cpp
+@@ -30,6 +30,8 @@
+ #include "FusionTuya.h"
+ #include "FusionPvOutput.h"
+ #include "FusionUpdate.h"
++#include "FusionDiag.h"
++#include "FusionDiagPage.h"
+ #include "SolarEdgeCloud.h"
+ #include "EnergaMeter.h"
+ #include <LittleFS.h>
+@@ -65,6 +67,21 @@ void WebApiFusionClass::init(AsyncWebServer& server, Scheduler&)
+     server.on("/api/fusion/prefs", HTTP_POST, BIND(onPrefsPost));
+     server.on("/api/fusion/secloud", HTTP_GET, BIND(onSeCloudGet));
+     server.on("/api/fusion/secloud", HTTP_POST, BIND(onSeCloudPost));
++
++    // diagnostics (0053): the ping answers without a login, it is the self-test of the web server
++    server.on("/api/fusion/ping", HTTP_GET, [](AsyncWebServerRequest* request) {
++        request->send(200, "text/plain", "ok");
++    });
++    server.on("/api/fusion/diag", HTTP_GET, [](AsyncWebServerRequest* request) {
++        if (!WebApi.checkCredentialsReadonly(request)) return;
++        AsyncJsonResponse* response = new AsyncJsonResponse();
++        FusionDiag.toJson(response->getRoot());
++        WebApi.sendJsonResponse(request, response, __FUNCTION__, __LINE__);
++    });
++    server.on("/fusion/diag", HTTP_GET, [](AsyncWebServerRequest* request) {
++        if (!WebApi.checkCredentialsReadonly(request)) return;
++        request->send(200, "text/html; charset=utf-8", FUSION_DIAG_HTML);
++    });
+ }
+ 
+ static void reply(AsyncWebServerRequest* request, AsyncJsonResponse* response, bool ok, const char* okMsg, const char* errMsg)
+diff --git a/src/main.cpp b/src/main.cpp
+index 05dd70f..2187170 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -13,6 +13,7 @@
+ #include "FusionLang.h"
+ #include "FusionTuya.h"
+ #include "FusionPvOutput.h"
++#include "FusionDiag.h"
+ #include "FusionUpdate.h"
+ #include "InverterSettings.h"
+ #include "Led_Single.h"
+@@ -183,6 +184,7 @@ void setup()
+     FusionPvOutput.init(scheduler);
+     SolarEdgeCloud.init();
+     EnergaMeter.init();
++    FusionDiag.init(scheduler);
+ 
+     ESP_LOGI(TAG, "Startup complete");
+ }
+-- 
+2.43.0
+
