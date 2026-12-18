@@ -1,0 +1,165 @@
+From 7a23305425c99e51aea73bcb2e81cc6ef873e5de Mon Sep 17 00:00:00 2001
+From: Okty <okty@localhost>
+Date: Fri, 18 Dec 2026 14:30:15 +0100
+Subject: [PATCH] Hoymiles day energy from the measured power: the MIT
+ lifetime/YieldDay counters run 1.5-3 kWh a day ahead of what the DC and AC
+ power add up to; today's energy, days, months, Tuya, PVOutput and the
+ per-panel energy now use the integrated power (gaps up to 3 min keep the last
+ power); setting on /fusion/settings to go back to the inverter counter
+
+---
+ include/EnergyHistory.h |  8 ++++++++
+ include/FusionPages.h   | 15 +++++++++++++++
+ src/EnergyHistory.cpp   | 40 +++++++++++++++++++++++++++++++++++++++-
+ src/WebApi_fusion.cpp   |  2 ++
+ 4 files changed, 64 insertions(+), 1 deletion(-)
+
+diff --git a/include/EnergyHistory.h b/include/EnergyHistory.h
+index 3a957ce..ee2ec44 100644
+--- a/include/EnergyHistory.h
++++ b/include/EnergyHistory.h
+@@ -77,6 +77,9 @@ public:
+     // grid import / export from the distributor's meter portal (Energa Mój Licznik)
+     void setGridDay(const char* key, float imp, float exp);
+     void setGridToday(const char* key, float imp, float exp);
++    // source of Hoymiles day energy: true = integrated live power (default), false = inverter counter
++    void reloadPrefs();
++    bool hoyFromPower() const { return _hoyFromPower; }
+ 
+ private:
+     void loop();
+@@ -107,6 +110,11 @@ private:
+     // lifetime counter shows much less (counter frozen, missing or a bad Modbus read)
+     float _hoyInt = 0, _seInt = 0;
+     uint32_t _intMs = 0;
++    // Hoymiles MIT counters read far more than the measured power adds up to (0054):
++    // by default the day energy comes from the power; short gaps keep the last power
++    bool _hoyFromPower = true;
++    float _hoyLastW = 0;
++    uint32_t _hoyLastMs = 0;
+     // consecutive readings below the stored counter / implausible jumps (bad reads)
+     uint8_t _back[4] = {}, _jump[4] = {};
+     char _firstProd[6] = { 0 }, _lastProd[6] = { 0 };
+diff --git a/include/FusionPages.h b/include/FusionPages.h
+index 35ef84f..0a5f1e1 100644
+--- a/include/FusionPages.h
++++ b/include/FusionPages.h
+@@ -312,6 +312,21 @@ table.ot tr.grp td{background:var(--bg);font-weight:600;color:var(--mu);font-siz
+   <div class="box rtu">SetApp: Commissioning → Site Communication → RS485-1 (lub RS485-2, jeśli RS485-1 zajmuje licznik albo bateria) → Protocol: <b>SunSpec (Non-SE Logger)</b>, Device ID taki jak wyżej, Baud rate jak wyżej. Połącz A–A i B–B skrętką, masę (G) też. Na końcu długiej linii daj terminator 120 Ω. Falownik może mieć tylko jednego mastera Modbus: RS485 albo TCP, nie oba.</div>
+ </section>
+ 
++<section>
++  <h3>Energia dnia · Hoymiles</h3>
++  <p class="sub">Licznik energii falownika MIT pokazuje więcej, niż wynika z mierzonej mocy (DC i AC). Domyślnie Fusion liczy energię z mocy, tak jak na wykresie. Licznik falownika i tak jest zapisywany na karcie SD.</p>
++  <div class="form">
++    <div><label for="hoySrc">Źródło energii dnia</label><select id="hoySrc"><option value="power">z mierzonej mocy (zalecane)</option><option value="counter">z licznika falownika</option></select><div class="hint">dotyczy „Dziś”, historii dni i miesięcy, Tuya i PVOutput</div></div>
++  </div>
++  <div class="actions"><button onclick="saveHoySrc()">Zapisz źródło energii</button></div>
++  <script>
++  (async()=>{try{const r=await fetch('/api/fusion/prefs');const j=r.ok?await r.json():{};document.getElementById('hoySrc').value=j.hoy_src==='counter'?'counter':'power';}catch(e){}})();
++  async function saveHoySrc(){try{const r=await fetch('/api/fusion/prefs');const j=(r.ok?await r.json():{})||{};j.hoy_src=document.getElementById('hoySrc').value;
++    const p=await fetch('/api/fusion/prefs',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'data='+encodeURIComponent(JSON.stringify(j))});
++    if(!p.ok)throw new Error('HTTP '+p.status);(window.toast||alert)('Zapisano');}catch(e){(window.toast||alert)('Błąd: '+e.message);}}
++  </script>
++</section>
++
+ <section>
+   <h3>Wyświetlacz</h3>
+   <p class="sub">Strony przełączasz przyciskiem BOOT (GPIO0) albo pokrętłem: obrót – następna/poprzednia strona, krótkie naciśnięcie – następna, przytrzymanie 1 s – automatyczne przełączanie wł./wył.</p>
+diff --git a/src/EnergyHistory.cpp b/src/EnergyHistory.cpp
+index 33fc212..e8e5076 100644
+--- a/src/EnergyHistory.cpp
++++ b/src/EnergyHistory.cpp
+@@ -31,8 +31,23 @@ EnergyHistoryClass::EnergyHistoryClass()
+ {
+ }
+ 
++void EnergyHistoryClass::reloadPrefs()
++{
++    bool fromPower = true;
++    File f = LittleFS.open("/uiprefs.json", "r");
++    if (f) {
++        JsonDocument d;
++        if (!deserializeJson(d, f)) fromPower = String(d["hoy_src"] | "power") != "counter";
++        f.close();
++    }
++    std::lock_guard<std::mutex> lock(_mutex);
++    if (fromPower != _hoyFromPower) ESP_LOGI(TAG, "Hoymiles day energy from %s", fromPower ? "power" : "counter");
++    _hoyFromPower = fromPower;
++}
++
+ void EnergyHistoryClass::init(Scheduler& scheduler)
+ {
++    reloadPrefs();
+     _loaded = load();
+     scheduler.addTask(_loopTask);
+     _loopTask.enable();
+@@ -133,7 +148,15 @@ void EnergyHistoryClass::loop()
+         if (_intMs && ms - _intMs < 120000UL) {
+             const float h = (ms - _intMs) / 3600000.0f;
+             // OpenDTU keeps the last power after the inverters went to sleep: count only answering ones
+-            if (Datastore.getIsAtLeastOneReachable()) _hoyInt += hoyW * h / 1000.0f;
++            float w = 0;
++            if (Datastore.getIsAtLeastOneReachable() && hoyW > 0.5f) {
++                w = hoyW;
++                _hoyLastW = hoyW;
++                _hoyLastMs = ms;
++            } else if (_hoyLastMs && ms - _hoyLastMs < 180000UL) {
++                w = _hoyLastW; // inverter did not answer / a single zero reading: keep the last power for up to 3 min
++            }
++            _hoyInt += w * h / 1000.0f;
+             _seInt += seW * h / 1000.0f;
+         }
+         _intMs = ms;
+@@ -174,6 +197,8 @@ EnergyRecord EnergyHistoryClass::todayRecord() const
+     r.se = std::max(sc, _seDay);
+     // counters far below the energy from the live power: they missed the day
+     if (hc < _hoyInt * 0.5f) r.hoy = std::max(r.hoy, _hoyInt);
++    // MIT counters run ahead of the measured power: use the power (setting, default on)
++    if (_hoyFromPower) r.hoy = _hoyInt;
+     if (sc < _seInt * 0.5f) r.se = std::max(r.se, _seInt);
+     r.exp = delta(_last.exp, _start.exp);
+     r.imp = delta(_last.imp, _start.imp);
+@@ -496,6 +521,19 @@ void EnergyHistoryClass::toJson(JsonVariant root)
+ 
+     std::lock_guard<std::mutex> lock(_mutex);
+     const EnergyRecord today = todayRecord();
++    // per-panel energy today follows the chosen source: scale the inverter's YieldDay
++    if (_hoyFromPower) {
++        float sum = 0;
++        for (JsonObject m : root["mppt"].as<JsonArray>()) sum += m["yd"] | 0.0f;
++        const float k = sum > 1.0f ? today.hoy * 1000.0f / sum : 0.0f;
++        for (JsonObject m : root["mppt"].as<JsonArray>()) {
++            m["yd"] = roundf((m["yd"] | 0.0f) * k);
++            for (JsonObject pn : m["panels"].as<JsonArray>()) pn["yd"] = roundf((pn["yd"] | 0.0f) * k * 10.0f) / 10.0f;
++        }
++        root["hoy_src"] = "power";
++    } else {
++        root["hoy_src"] = "counter";
++    }
+     auto td = root["today"].to<JsonObject>();
+     recToJson(td, today, true);
+     td["first"] = _firstProd;
+diff --git a/src/WebApi_fusion.cpp b/src/WebApi_fusion.cpp
+index 454c12e..9804ac0 100644
+--- a/src/WebApi_fusion.cpp
++++ b/src/WebApi_fusion.cpp
+@@ -31,6 +31,7 @@
+ #include "FusionPvOutput.h"
+ #include "FusionUpdate.h"
+ #include "FusionDiag.h"
++#include "EnergyHistory.h"
+ #include "FusionDiagPage.h"
+ #include "SolarEdgeCloud.h"
+ #include "EnergaMeter.h"
+@@ -285,6 +286,7 @@ void WebApiFusionClass::onPrefsPost(AsyncWebServerRequest* request)
+             f.close();
+         }
+     }
++    if (ok) EnergyHistory.reloadPrefs();
+     reply(request, response, ok, "Settings saved!", "Failed to save settings!");
+ }
+ 
+-- 
+2.43.0
+
