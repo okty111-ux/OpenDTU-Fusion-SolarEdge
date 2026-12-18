@@ -1,0 +1,163 @@
+From 4b38f6521c158da3dde0973d73f032b9b25b6af9 Mon Sep 17 00:00:00 2001
+From: Okty <okty@localhost>
+Date: Fri, 18 Dec 2026 14:46:18 +0100
+Subject: [PATCH] History: past days get the Hoymiles energy from the power
+ logged on the SD card (one time, days logged at least 80% between 07:00 and
+ 17:00); months and years follow
+
+---
+ include/EnergyHistory.h |  5 +++++
+ include/SdHistory.h     |  3 +++
+ src/EnergyHistory.cpp   | 29 +++++++++++++++++++++++++
+ src/SdHistory.cpp       | 47 +++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 84 insertions(+)
+
+diff --git a/include/EnergyHistory.h b/include/EnergyHistory.h
+index ee2ec44..270269a 100644
+--- a/include/EnergyHistory.h
++++ b/include/EnergyHistory.h
+@@ -12,6 +12,7 @@
+  */
+ #pragma once
+ 
++#include <Arduino.h>
+ #include <ArduinoJson.h>
+ #include <TaskSchedulerDeclarations.h>
+ #include <deque>
+@@ -80,6 +81,10 @@ public:
+     // source of Hoymiles day energy: true = integrated live power (default), false = inverter counter
+     void reloadPrefs();
+     bool hoyFromPower() const { return _hoyFromPower; }
++    // finished days kept in flash ("YYYY-MM-DD")
++    std::vector<String> dayKeys();
++    // replace the Hoymiles energy of a finished day (kWh); month and year follow; false = no such day
++    bool correctDayHoy(const char* key, float hoy, float& old);
+ 
+ private:
+     void loop();
+diff --git a/include/SdHistory.h b/include/SdHistory.h
+index acc046c..b9af0f2 100644
+--- a/include/SdHistory.h
++++ b/include/SdHistory.h
+@@ -38,6 +38,9 @@ private:
+     String _first;
+     uint32_t _firstMs = 0;
+     bool _importDone = false;
++    bool _fixDone = false, _fixStarted = false;
++    std::vector<String> _fixKeys;
++    uint16_t _fixCount = 0;
+ };
+ 
+ extern SdHistoryClass SdHistory;
+diff --git a/src/EnergyHistory.cpp b/src/EnergyHistory.cpp
+index e8e5076..39300d8 100644
+--- a/src/EnergyHistory.cpp
++++ b/src/EnergyHistory.cpp
+@@ -425,6 +425,35 @@ int EnergyHistoryClass::importDays(const std::vector<EnergyRecord>& days)
+     return 1;
+ }
+ 
++std::vector<String> EnergyHistoryClass::dayKeys()
++{
++    std::lock_guard<std::mutex> lock(_mutex);
++    std::vector<String> v;
++    for (const auto& d : _days) v.push_back(d.key);
++    return v;
++}
++
++bool EnergyHistoryClass::correctDayHoy(const char* key, float hoy, float& old)
++{
++    std::lock_guard<std::mutex> lock(_mutex);
++    for (auto& d : _days) {
++        if (strcmp(d.key, key) != 0) continue;
++        old = d.hoy;
++        const float diff = hoy - d.hoy;
++        d.hoy = hoy;
++        char month[8], year[5];
++        strlcpy(month, key, sizeof(month));
++        strlcpy(year, key, sizeof(year));
++        for (auto& m : _months)
++            if (strcmp(m.key, month) == 0) m.hoy = std::max(0.0f, m.hoy + diff);
++        for (auto& y : _years)
++            if (strcmp(y.key, year) == 0) y.hoy = std::max(0.0f, y.hoy + diff);
++        save();
++        return true;
++    }
++    return false;
++}
++
+ void EnergyHistoryClass::reset()
+ {
+     std::lock_guard<std::mutex> lock(_mutex);
+diff --git a/src/SdHistory.cpp b/src/SdHistory.cpp
+index 002b5ef..8e36e37 100644
+--- a/src/SdHistory.cpp
++++ b/src/SdHistory.cpp
+@@ -4,10 +4,13 @@
+ #include "PowerLog.h"
+ #include "SdLogger.h"
+ #include <SD_MMC.h>
++#include <LittleFS.h>
++#include "FusionDiag.h"
+ #include <map>
+ 
+ #undef TAG
+ static const char* TAG = "sdhist";
++#define HFIX_DONE "/fusion_hfix1.done"
+ 
+ SdHistoryClass SdHistory;
+ 
+@@ -266,6 +269,50 @@ void SdHistoryClass::loop()
+         _first = f;
+         _firstMs = millis() | 1;
+     }
++    // one time (0055): finished days get the Hoymiles energy from the logged power instead of
++    // the inverter counter, which ran 1.5-3 kWh a day ahead; one day per run (every 30 s)
++    if (_importDone && !_fixDone && EnergyHistory.hoyFromPower()) {
++        if (LittleFS.exists(HFIX_DONE)) {
++            _fixDone = true;
++        } else {
++            if (_fixKeys.empty() && !_fixStarted) {
++                _fixKeys = EnergyHistory.dayKeys();
++                _fixStarted = true;
++            }
++            if (_fixKeys.empty()) {
++                File f = LittleFS.open(HFIX_DONE, "w");
++                if (f) {
++                    f.print(String(_fixCount));
++                    f.close();
++                }
++                _fixDone = true;
++                if (_fixCount) FusionDiag.event("historia Hoymiles przeliczona z mocy: " + String(_fixCount) + " dni");
++            } else {
++                const String key = _fixKeys.front();
++                _fixKeys.erase(_fixKeys.begin());
++                JsonDocument d;
++                if (dayCurve(key, d.to<JsonObject>())) {
++                    JsonArrayConst a = d["hoy"].as<JsonArrayConst>();
++                    float wh = 0;
++                    int day = 0; // slots with data 07:00-17:00
++                    int i = 0;
++                    for (JsonVariantConst v : a) {
++                        if (!v.isNull()) {
++                            wh += v.as<float>() * POWERLOG_STEP_MIN / 60.0f;
++                            if (i >= 7 * 60 / POWERLOG_STEP_MIN && i < 17 * 60 / POWERLOG_STEP_MIN) day++;
++                        }
++                        i++;
++                    }
++                    const int need = (10 * 60 / POWERLOG_STEP_MIN) * 8 / 10; // 80% of the day logged
++                    float old = 0;
++                    if (day >= need && EnergyHistory.correctDayHoy(key.c_str(), wh / 1000.0f, old)) {
++                        _fixCount++;
++                        ESP_LOGI(TAG, "%s Hoymiles %.3f -> %.3f kWh", key.c_str(), old, wh / 1000.0f);
++                    }
++                }
++            }
++        }
++    }
+     if (!_importDone) {
+         std::vector<EnergyRecord> v;
+         if (readDays(v, "", "")) {
+-- 
+2.43.0
+
