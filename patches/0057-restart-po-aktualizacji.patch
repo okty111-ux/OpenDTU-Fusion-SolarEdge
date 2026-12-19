@@ -1,0 +1,41 @@
+From 7d296e086ddd1b1d39d9b7e1a4246d6e2e4a7a1d Mon Sep 17 00:00:00 2001
+From: Okty <okty@localhost>
+Date: Sat, 19 Dec 2026 19:56:35 +0100
+Subject: [PATCH] Restart after an update: a normal restart instead of the
+ deep-sleep restart when a new firmware waits in the other OTA slot (after
+ waking from deep sleep the old slot started again, so updates only became
+ active after a power cycle or a watchdog reset)
+
+---
+ src/RestartHelper.cpp | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/RestartHelper.cpp b/src/RestartHelper.cpp
+index 509b832..bcc5101 100644
+--- a/src/RestartHelper.cpp
++++ b/src/RestartHelper.cpp
+@@ -9,6 +9,7 @@
+ #include "SolarEdgeCloud.h"
+ #include <Esp.h>
+ #include <esp_sleep.h>
++#include <esp_ota_ops.h>
+ 
+ RestartHelperClass RestartHelper;
+ 
+@@ -38,6 +39,13 @@ void RestartHelperClass::loop()
+         return;
+     }
+     seCloudCleanRestart();
++    // A new firmware is waiting in the other OTA slot: a wake-up from deep sleep starts the slot
++    // that ran before the sleep again (the update never became active), so restart normally.
++    const esp_partition_t* boot = esp_ota_get_boot_partition();
++    const esp_partition_t* run = esp_ota_get_running_partition();
++    if (boot && run && boot->address != run->address) {
++        esp_restart(); // does not return
++    }
+     // Restart through a short deep sleep: radio, Wi-Fi and the digital part are switched
+     // off and start like after a power cycle. A plain software restart sometimes left
+     // Fusion without network until the power was switched off and on.
+-- 
+2.43.0
+
