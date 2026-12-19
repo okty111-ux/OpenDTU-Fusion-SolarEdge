@@ -1,0 +1,37 @@
+From 2dbefad6fd182d0f7c6cb5dfa2d078c78471551a Mon Sep 17 00:00:00 2001
+From: Okty <okty@localhost>
+Date: Sat, 19 Dec 2026 19:26:10 +0100
+Subject: [PATCH] SD history: strip the UTF-8 BOM of the CSV files (the header
+ was never found, so past days read from the card were empty: day charts from
+ the card and the Hoymiles history correction); run the correction again
+
+---
+ src/SdHistory.cpp | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/SdHistory.cpp b/src/SdHistory.cpp
+index 8e36e37..22f0b98 100644
+--- a/src/SdHistory.cpp
++++ b/src/SdHistory.cpp
+@@ -10,7 +10,7 @@
+ 
+ #undef TAG
+ static const char* TAG = "sdhist";
+-#define HFIX_DONE "/fusion_hfix1.done"
++#define HFIX_DONE "/fusion_hfix2.done" // hfix1 ran while the BOM made every day empty
+ 
+ SdHistoryClass SdHistory;
+ 
+@@ -54,6 +54,9 @@ static int col(const std::vector<String>& h, const char* name)
+ static String readLine(File& f)
+ {
+     String l = f.readStringUntil('\n');
++    // files start with a UTF-8 BOM (for Excel): without stripping it the header "czas" was never
++    // recognised and every day read from the card came out empty
++    if (l.length() >= 3 && (uint8_t)l[0] == 0xEF && (uint8_t)l[1] == 0xBB && (uint8_t)l[2] == 0xBF) l.remove(0, 3);
+     l.trim();
+     return l;
+ }
+-- 
+2.43.0
+
