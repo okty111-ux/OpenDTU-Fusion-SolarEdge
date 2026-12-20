@@ -1,0 +1,65 @@
+From fd1d52020139b08750d1eaf198e822e405d976f6 Mon Sep 17 00:00:00 2001
+From: Okty <okty@localhost>
+Date: Sun, 20 Dec 2026 10:00:57 +0100
+Subject: [PATCH] SolarEdge cloud: fetch every 5 or 10 min (page offered only
+ 15/30/60), at night at most every 30 min; the first power of the day counts
+ the energy over at most 30 min (was spread over the whole night, so the power
+ stayed near 0 W)
+
+---
+ include/FusionPages.h  | 4 ++--
+ src/SolarEdgeCloud.cpp | 9 +++++++--
+ 2 files changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/include/FusionPages.h b/include/FusionPages.h
+index 0a5f1e1..b66c796 100644
+--- a/include/FusionPages.h
++++ b/include/FusionPages.h
+@@ -1143,7 +1143,7 @@ table.ot tr.grp td{background:var(--bg);font-weight:600;color:var(--mu);font-siz
+     <div><label for="site">ID instalacji (Site ID)</label><input id="site" type="text" inputmode="numeric" maxlength="12" autocomplete="off"><div class="hint">liczba z adresu portalu: monitoring.solaredge.com/…/<b>1234567</b>/…</div></div>
+     <div><label for="user">E-mail do portalu</label><input id="user" type="text" inputmode="email" maxlength="80" autocomplete="off" spellcheck="false"></div>
+     <div><label for="pass">Hasło do portalu</label><input id="pass" type="password" maxlength="80" autocomplete="new-password"><div class="hint" id="passH">zostaw puste, aby nie zmieniać</div></div>
+-    <div><label for="iv">Pobieraj co</label><select id="iv"><option value="15">15 min</option><option value="30">30 min</option><option value="60">60 min</option></select><div class="hint">portal odświeża dane co 15 min</div></div>
++    <div><label for="iv">Pobieraj co</label><select id="iv"><option value="5">5 min</option><option value="10">10 min</option><option value="15">15 min</option><option value="30">30 min</option><option value="60">60 min</option></select><div class="hint">portal dopisuje energię co 15 min; co 5 min moc i „Dziś” pojawiają się najwyżej 5 min po portalu (w nocy rzadziej)</div></div>
+   </div>
+   <div class="actions"><button onclick="save()">Zapisz i połącz</button><button class="sec" onclick="refresh()">Pobierz teraz</button></div>
+   <div class="box">Hasło jest zapisane tylko w pamięci Fusion i nigdy nie jest pokazywane na stronie. Po pierwszym logowaniu Fusion używa tokenu odświeżania, więc loguje się hasłem rzadko. Konto nie może mieć włączonej weryfikacji dwuetapowej (kodu SMS/e-mail). To nieoficjalny sposób dostępu – jeśli SolarEdge zmieni portal, pobieranie może przestać działać.</div>
+@@ -1173,7 +1173,7 @@ function render(c){
+     rows+=`<tr${x.stale?' class="stale"':''}><td><b>${esc(x.name)}</b><div class="mu">${esc(x.serial)}${x.panel?' · '+esc(x.panel):''}${x.status&&x.status!=='active'?' · '+esc(x.status):''}</div></td>`+
+     `<td class="r">${x.p==null?'–':nf(x.p,1)+' W'}</td><td class="r">${x.u==null?'–':nf(x.u,1)+' V'}</td><td class="r">${x.i==null?'–':nf(x.i,2)+' A'}</td><td class="r">${x.uo==null?'–':nf(x.uo,1)+' V'}</td><td class="r">${x.t==null?'–':nf(x.t,0)+' °C'}</td><td class="r">${x.wh==null?'–':nf(x.wh)+' Wh'}</td></tr>`;});
+   $('opt').tBodies[0].innerHTML=rows;
+-  if(!filled){$('en').checked=c.enabled;$('site').value=c.site||'';$('user').value=c.user||'';$('iv').value=String(c.interval>=60?60:c.interval>=30?30:15);$('passH').textContent=c.has_password?'zapisane – zostaw puste, aby nie zmieniać':'wymagane';filled=true;}
++  if(!filled){$('en').checked=c.enabled;$('site').value=c.site||'';$('user').value=c.user||'';$('iv').value=String(c.interval>=60?60:c.interval>=30?30:c.interval>=15?15:c.interval>=10?10:5);$('passH').textContent=c.has_password?'zapisane – zostaw puste, aby nie zmieniać':'wymagane';filled=true;}
+ }
+ async function load(){try{render(await get('/api/fusion/secloud'));}catch(e){}}
+ async function save(){
+diff --git a/src/SolarEdgeCloud.cpp b/src/SolarEdgeCloud.cpp
+index 0d84eba..f472c71 100644
+--- a/src/SolarEdgeCloud.cpp
++++ b/src/SolarEdgeCloud.cpp
+@@ -1151,7 +1151,9 @@ bool SolarEdgeCloudClass::fetchProduction()
+             _prodPrevT = now;
+             _prodChangeT = now;
+         } else if (d > _prodPrevWh + 0.5f) {
+-            const double dt = difftime(now, _prodPrevT);
++            // after a flat period (morning start, clouds) the new energy was produced within the
++            // last portal steps, not since the last change hours ago: count at most 30 min
++            const double dt = std::min(difftime(now, _prodPrevT), 1800.0);
+             if (dt >= 240) _prodPowerW = (d - _prodPrevWh) * 3600.0 / dt;
+             _prodPrevWh = d;
+             _prodPrevT = now;
+@@ -1252,7 +1254,10 @@ void SolarEdgeCloudClass::taskLoop()
+             _loginBlocked = false;
+         }
+         const bool manual = _refresh;
+-        bool due = (first && !_crashPaused) || manual || millis() - last >= c.interval * 60000UL + backoff;
++        // at night nothing changes: at most every 30 min (fewer requests to the portal)
++        const bool dark = SunPosition.isSunsetAvailable() && !SunPosition.isDayPeriod();
++        const uint32_t every = dark ? std::max<uint32_t>(c.interval, 30) : c.interval;
++        bool due = (first && !_crashPaused) || manual || millis() - last >= every * 60000UL + backoff;
+         // a rejected login is not retried automatically (the portal locks the account
+         // after repeated attempts) - only after saving settings or "Pobierz teraz"
+         if (_loginBlocked && !manual) due = false;
+-- 
+2.43.0
+
