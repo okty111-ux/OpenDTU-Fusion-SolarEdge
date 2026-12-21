@@ -1,0 +1,240 @@
+From 93b8a84ee3e9926441c1328100ea2a26928218e6 Mon Sep 17 00:00:00 2001
+From: Okty <okty@localhost>
+Date: Mon, 21 Dec 2026 19:27:45 +0100
+Subject: [PATCH] SolarEdge cloud: after a crash during a fetch retry by itself
+ in 30 min (manual only after 3 crashes in a row), crash written to the
+ diagnostics log; a rejected login after earlier successful fetches is retried
+ with back-off; network tasks at idle priority so a long TLS/JSON step cannot
+ starve the idle task (task watchdog); after missed fetches the chart gets the
+ average SolarEdge power for the gap
+
+---
+ include/PowerLog.h       |  2 ++
+ include/SolarEdgeCloud.h |  4 +++-
+ src/EnergaMeter.cpp      |  2 +-
+ src/FusionPvOutput.cpp   |  2 +-
+ src/FusionUpdate.cpp     |  2 +-
+ src/PowerLog.cpp         | 18 +++++++++++++++
+ src/SolarEdgeCloud.cpp   | 48 +++++++++++++++++++++++++++++++---------
+ 7 files changed, 64 insertions(+), 14 deletions(-)
+
+diff --git a/include/PowerLog.h b/include/PowerLog.h
+index ec2c48d..f94ad80 100644
+--- a/include/PowerLog.h
++++ b/include/PowerLog.h
+@@ -31,6 +31,8 @@ public:
+     // copies today's curve in W, POWERLOG_NONE = no data
+     void getToday(uint16_t* hoy, uint16_t* se, size_t n, uint16_t& currentSlot);
+     void reset();
++    // fill today's SolarEdge slots between two times that have no power (0 or none) with w
++    void fillSe(time_t from, time_t to, float w);
+ 
+ private:
+     void loop();
+diff --git a/include/SolarEdgeCloud.h b/include/SolarEdgeCloud.h
+index abca853..4a0f10b 100644
+--- a/include/SolarEdgeCloud.h
++++ b/include/SolarEdgeCloud.h
+@@ -110,7 +110,9 @@ private:
+     // site power from the growth of today's production
+     String _prodDay;
+     float _prodPrevWh = NAN, _prodPowerW = NAN;
+-    time_t _prodPrevT = 0, _prodChangeT = 0;
++    time_t _prodPrevT = 0, _prodChangeT = 0, _prodLastFetchT = 0;
++    bool _crashManual = false;
++    bool _everOk = false; // a fetch worked since start / since the settings were saved
+ };
+ 
+ // planned restart (update, button): not a crash of the fetch
+diff --git a/src/EnergaMeter.cpp b/src/EnergaMeter.cpp
+index 341b756..3a7ce68 100644
+--- a/src/EnergaMeter.cpp
++++ b/src/EnergaMeter.cpp
+@@ -382,7 +382,7 @@ void EnergaMeterClass::init()
+ {
+     load();
+     _state = _cfg.enabled ? "oczekuje" : "wyłączone";
+-    if (xTaskCreatePinnedToCore(taskEntry, "energa", 10240, this, 1, nullptr, 0) != pdPASS) ESP_LOGE(TAG, "task not started");
++    if (xTaskCreatePinnedToCore(taskEntry, "energa", 10240, this, tskIDLE_PRIORITY, nullptr, 0) != pdPASS) ESP_LOGE(TAG, "task not started");
+ }
+ 
+ void EnergaMeterClass::taskEntry(void* arg) { static_cast<EnergaMeterClass*>(arg)->taskLoop(); }
+diff --git a/src/FusionPvOutput.cpp b/src/FusionPvOutput.cpp
+index 1256b8c..ebe0ef8 100644
+--- a/src/FusionPvOutput.cpp
++++ b/src/FusionPvOutput.cpp
+@@ -126,7 +126,7 @@ void FusionPvOutputClass::loop()
+         // Tuya closes its TLS connection first (not enough memory for two)
+         if (_held && !FusionTuya.idle() && millis() - _pendingSince < 10000) return;
+         _pending = false;
+-        if (xTaskCreatePinnedToCore(taskEntry, "fusion_pvo", 6144, this, 1, nullptr, 0) != pdPASS) {
++        if (xTaskCreatePinnedToCore(taskEntry, "fusion_pvo", 6144, this, tskIDLE_PRIORITY, nullptr, 0) != pdPASS) {
+             if (_held) FusionTuya.hold(false);
+             _held = false;
+             _busy = false;
+diff --git a/src/FusionUpdate.cpp b/src/FusionUpdate.cpp
+index ec25696..773fc38 100644
+--- a/src/FusionUpdate.cpp
++++ b/src/FusionUpdate.cpp
+@@ -202,7 +202,7 @@ void FusionUpdateClass::loop()
+     if (_startPending) {
+         if (!FusionTuya.idle() && millis() - _pendingSince < 10000) return;
+         _startPending = false;
+-        if (xTaskCreatePinnedToCore(taskEntry, "fusion_upd", 10240, this, 1, nullptr, 0) != pdPASS) {
++        if (xTaskCreatePinnedToCore(taskEntry, "fusion_upd", 10240, this, tskIDLE_PRIORITY, nullptr, 0) != pdPASS) {
+             FusionTuya.hold(false);
+             _busy = false;
+             setState(FuState::Error, "brak pamięci na zadanie");
+diff --git a/src/PowerLog.cpp b/src/PowerLog.cpp
+index 162415b..bc49193 100644
+--- a/src/PowerLog.cpp
++++ b/src/PowerLog.cpp
+@@ -159,6 +159,24 @@ void PowerLogClass::getToday(uint16_t* hoy, uint16_t* se, size_t n, uint16_t& cu
+     currentSlot = _slot < 0 ? 0 : _slot;
+ }
+ 
++void PowerLogClass::fillSe(time_t from, time_t to, float w)
++{
++    struct tm a, b;
++    localtime_r(&from, &a);
++    localtime_r(&to, &b);
++    std::lock_guard<std::mutex> lock(_mutex);
++    char date[11];
++    strftime(date, sizeof(date), "%Y-%m-%d", &b);
++    if (strcmp(_today.date, date) != 0) return;
++    int s0 = (a.tm_yday == b.tm_yday) ? (a.tm_hour * 60 + a.tm_min) / POWERLOG_STEP_MIN + 1 : 0;
++    const int s1 = (b.tm_hour * 60 + b.tm_min) / POWERLOG_STEP_MIN; // the running slot keeps its live value
++    const uint16_t v = clampW(w);
++    for (int i = std::max(0, s0); i < s1 && i < POWERLOG_SLOTS; i++) {
++        if (_today.se[i] == 0 || _today.se[i] == POWERLOG_NONE) _today.se[i] = v;
++    }
++    _dirty = true;
++}
++
+ void PowerLogClass::reset()
+ {
+     std::lock_guard<std::mutex> lock(_mutex);
+diff --git a/src/SolarEdgeCloud.cpp b/src/SolarEdgeCloud.cpp
+index f472c71..94e721d 100644
+--- a/src/SolarEdgeCloud.cpp
++++ b/src/SolarEdgeCloud.cpp
+@@ -3,6 +3,8 @@
+ #include "SolarEdge.h"
+ #include "SunPosition.h"
+ #include "FusionTuya.h"
++#include "FusionDiag.h"
++#include "PowerLog.h"
+ #include <LittleFS.h>
+ #include <errno.h>
+ #include <esp_attr.h>
+@@ -215,6 +217,7 @@ static String cookieHeader(const std::map<String, String>& jar)
+ // cloud is paused and the step is shown, instead of a restart loop.
+ static RTC_NOINIT_ATTR uint32_t s_crashMagic;
+ static RTC_NOINIT_ATTR uint32_t s_step;
++static RTC_NOINIT_ATTR uint32_t s_crashCount; // crashes in a row during a fetch
+ 
+ void seCloudCleanRestart()
+ {
+@@ -724,7 +727,9 @@ bool SolarEdgeCloudClass::login()
+     }
+     if (code.isEmpty()) {
+         setError(loginFailText(ctx, st, lastUrl, inputs.size()));
+-        _loginBlocked = true;
++        // never logged in with these settings: likely a wrong password, stop (the portal locks
++        // accounts after repeated failures); it worked before: a portal hiccup, retry with back-off
++        if (!_everOk) _loginBlocked = true;
+         return false;
+     }
+ 
+@@ -1151,16 +1156,27 @@ bool SolarEdgeCloudClass::fetchProduction()
+             _prodPrevT = now;
+             _prodChangeT = now;
+         } else if (d > _prodPrevWh + 0.5f) {
+-            // after a flat period (morning start, clouds) the new energy was produced within the
+-            // last portal steps, not since the last change hours ago: count at most 30 min
+-            const double dt = std::min(difftime(now, _prodPrevT), 1800.0);
+-            if (dt >= 240) _prodPowerW = (d - _prodPrevWh) * 3600.0 / dt;
++            const double real = difftime(now, _prodPrevT);
++            const bool gap = _prodLastFetchT && difftime(now, _prodLastFetchT) > (2.0 * getConfig().interval + 5) * 60;
++            if (gap && real > 0 && real < 12 * 3600) {
++                // fetches were missed (error, pause, restart): the energy came over the whole gap;
++                // the chart gets the average power for the slots of the gap
++                const float w = (d - _prodPrevWh) * 3600.0 / real;
++                PowerLog.fillSe(_prodPrevT, now, w);
++                _prodPowerW = w;
++            } else {
++                // after a flat period (morning start, clouds) the new energy was produced within the
++                // last portal steps, not since the last change hours ago: count at most 30 min
++                const double dt = std::min(real, 1800.0);
++                if (dt >= 240) _prodPowerW = (d - _prodPrevWh) * 3600.0 / dt;
++            }
+             _prodPrevWh = d;
+             _prodPrevT = now;
+             _prodChangeT = now;
+         } else if (difftime(now, _prodChangeT) > 45 * 60) {
+             _prodPowerW = 0; // no growth for 45 min
+         }
++        _prodLastFetchT = now;
+     }
+     return true;
+ }
+@@ -1221,17 +1237,25 @@ void SolarEdgeCloudClass::init()
+     _state = _cfg.enabled ? "oczekuje" : "wyłączone";
+     const esp_reset_reason_t rr = esp_reset_reason();
+     const bool crashed = rr == ESP_RST_PANIC || rr == ESP_RST_INT_WDT || rr == ESP_RST_TASK_WDT || rr == ESP_RST_WDT;
++    if (s_crashMagic != CRASH_MAGIC) s_crashCount = 0;
+     if (crashed && s_crashMagic == CRASH_MAGIC && s_step != 0) {
+-        _error = String("Poprzednie uruchomienie Fusion zakończyło się awarią podczas: ") + stepName(s_step)
+-            + " (" + (rr == ESP_RST_PANIC ? "błąd programu" : "zawieszenie") + "). Pobieranie wstrzymane – kliknij „Pobierz teraz”, aby spróbować ponownie.";
++        s_crashCount++;
++        const String what = String(stepName(s_step)) + " (" + (rr == ESP_RST_PANIC ? "błąd programu" : "zawieszenie") + ")";
++        FusionDiag.event("awaria podczas pobierania z chmury SolarEdge: " + what);
++        // one crash: try again by itself in 30 minutes; crashes in a row: wait for "Pobierz teraz"
++        _crashManual = s_crashCount >= 3;
++        _error = String("Poprzednie uruchomienie Fusion zakończyło się awarią podczas: ") + what + ". "
++            + (_crashManual ? "To już kolejna awaria z rzędu – pobieranie wstrzymane, kliknij „Pobierz teraz”, aby spróbować ponownie."
++                            : "Ponowię pobieranie samoczynnie za 30 minut.");
+         _state = "błąd";
+-        _loginBlocked = true;
+         _crashPaused = true;
++    } else if (!crashed) {
++        s_crashCount = 0;
+     }
+     s_crashMagic = CRASH_MAGIC;
+     s_step = 0;
+     // 16 kB: TLS handshake + JSON parsing in this task
+-    if (xTaskCreatePinnedToCore(taskEntry, "secloud", 16384, this, 1, nullptr, 0) != pdPASS) {
++    if (xTaskCreatePinnedToCore(taskEntry, "secloud", 16384, this, tskIDLE_PRIORITY, nullptr, 0) != pdPASS) {
+         ESP_LOGE(TAG, "task not started");
+     }
+ }
+@@ -1252,12 +1276,14 @@ void SolarEdgeCloudClass::taskLoop()
+             _cfgChanged = false;
+             backoff = 0;
+             _loginBlocked = false;
++            _everOk = false; // new e-mail/password: a rejected login stops again
+         }
+         const bool manual = _refresh;
+         // at night nothing changes: at most every 30 min (fewer requests to the portal)
+         const bool dark = SunPosition.isSunsetAvailable() && !SunPosition.isDayPeriod();
+         const uint32_t every = dark ? std::max<uint32_t>(c.interval, 30) : c.interval;
+-        bool due = (first && !_crashPaused) || manual || millis() - last >= every * 60000UL + backoff;
++        bool due = (first && !_crashPaused) || manual || (!first && millis() - last >= every * 60000UL + backoff);
++        if (_crashPaused && !manual) due = !_crashManual && millis() > 30 * 60000UL;
+         // a rejected login is not retried automatically (the portal locks the account
+         // after repeated attempts) - only after saving settings or "Pobierz teraz"
+         if (_loginBlocked && !manual) due = false;
+@@ -1271,8 +1297,10 @@ void SolarEdgeCloudClass::taskLoop()
+             last = millis();
+             const bool ok = cycle();
+             step(0); // finished without a crash
++            s_crashCount = 0;
+             if (ok) {
+                 backoff = 0;
++                _everOk = true;
+             } else {
+                 // failed logins: wait longer, the portal blocks repeated attempts
+                 backoff = min<uint32_t>(backoff ? backoff * 2 : 5 * 60000UL, 6 * 3600000UL);
+-- 
+2.43.0
+
