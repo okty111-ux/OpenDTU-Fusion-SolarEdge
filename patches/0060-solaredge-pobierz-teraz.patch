@@ -1,0 +1,80 @@
+From 08d510851b392eeaf1ecd9496ad5ff4cfa6661a7 Mon Sep 17 00:00:00 2001
+From: Okty <okty@localhost>
+Date: Tue, 22 Dec 2026 13:02:48 +0100
+Subject: [PATCH] SolarEdge cloud page: "Pobierz teraz" waits for the fetch
+ (status every 3 s, busy flag) instead of reloading once after 8 s, which was
+ before the login and download had finished
+
+---
+ include/FusionPages.h    | 9 ++++++++-
+ include/SolarEdgeCloud.h | 2 ++
+ src/SolarEdgeCloud.cpp   | 5 ++++-
+ 3 files changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/include/FusionPages.h b/include/FusionPages.h
+index b66c796..8b3d0dc 100644
+--- a/include/FusionPages.h
++++ b/include/FusionPages.h
+@@ -1181,7 +1181,14 @@ async function save(){
+   if($('en').checked&&!/^\d{3,12}$/.test(site)){toast('Podaj ID instalacji (same cyfry)',false);return;}
+   try{await post('/api/fusion/secloud',{enabled:$('en').checked,site,user:$('user').value.trim(),password:$('pass').value,interval:+$('iv').value});$('pass').value='';filled=false;toast('Zapisano – logowanie w ciągu kilku sekund');setTimeout(load,1500);}catch(e){toast('Błąd: '+e.message,false);}
+ }
+-async function refresh(){try{await post('/api/fusion/secloud/refresh');toast('Pobieranie…');setTimeout(load,8000);}catch(e){toast('Błąd: '+e.message,false);}}
++async function refresh(){try{const b=await get('/api/fusion/secloud');const before=b.last_ok||0;await post('/api/fusion/secloud/refresh');toast('Pobieranie… (logowanie i pobranie trwa zwykle 10–60 s)');
++const t0=Date.now();let started=false;
++const poll=async()=>{let j;try{j=await get('/api/fusion/secloud');render(j);}catch(e){}
++if(j&&j.busy)started=true;
++if(j&&(j.last_ok||0)>before&&!j.busy){toast('Pobrano');return;}
++if(j&&started&&!j.busy&&j.error){toast('Błąd: '+j.error,false);return;}
++if(Date.now()-t0>120000){toast('Pobieranie trwa długo – sprawdź status za chwilę',false);return;}
++setTimeout(poll,3000);};setTimeout(poll,2000);}catch(e){toast('Błąd: '+e.message,false);}}
+ load();setInterval(load,15000);
+ </script>
+ </div></div>
+diff --git a/include/SolarEdgeCloud.h b/include/SolarEdgeCloud.h
+index 4a0f10b..f463770 100644
+--- a/include/SolarEdgeCloud.h
++++ b/include/SolarEdgeCloud.h
+@@ -23,6 +23,7 @@
+ #include <Arduino.h>
+ #include <ArduinoJson.h>
+ #include <mutex>
++#include <atomic>
+ #include <vector>
+ 
+ struct SolarEdgeData;
+@@ -112,6 +113,7 @@ private:
+     float _prodPrevWh = NAN, _prodPowerW = NAN;
+     time_t _prodPrevT = 0, _prodChangeT = 0, _prodLastFetchT = 0;
+     bool _crashManual = false;
++    std::atomic<bool> _busy { false };
+     bool _everOk = false; // a fetch worked since start / since the settings were saved
+ };
+ 
+diff --git a/src/SolarEdgeCloud.cpp b/src/SolarEdgeCloud.cpp
+index 94e721d..0fae98e 100644
+--- a/src/SolarEdgeCloud.cpp
++++ b/src/SolarEdgeCloud.cpp
+@@ -1295,7 +1295,9 @@ void SolarEdgeCloudClass::taskLoop()
+             _crashPaused = false;
+             first = false;
+             last = millis();
++            _busy = true;
+             const bool ok = cycle();
++            _busy = false;
+             step(0); // finished without a crash
+             s_crashCount = 0;
+             if (ok) {
+@@ -1350,7 +1352,8 @@ void SolarEdgeCloudClass::toJson(JsonVariant root)
+     root["error"] = _error;
+     root["requests"] = _requests;
+     root["logins"] = _logins;
+-    root["paused"] = _loginBlocked;
++    root["paused"] = _loginBlocked || (_crashPaused && _crashManual);
++    root["busy"] = _busy.load();
+     root["valid"] = _data.valid;
+     root["last_ok"] = (uint32_t)_data.lastOkEpoch;
+     root["age_s"] = _data.valid ? (millis() - _data.lastOkMs) / 1000 : 0;
+-- 
+2.43.0
+
