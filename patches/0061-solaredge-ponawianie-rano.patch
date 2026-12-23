@@ -1,0 +1,68 @@
+From 24edc292abd7deb3bfa0ec9f2e7a6d1ceb2f868a Mon Sep 17 00:00:00 2001
+From: Okty <okty@localhost>
+Date: Wed, 23 Dec 2026 10:32:03 +0100
+Subject: [PATCH] SolarEdge cloud: after earlier successful fetches a failure
+ waits at most 30 min (was doubling up to 6 h, so failures at night left the
+ cloud silent until noon); at sunrise the back-off is cleared and a fetch
+ starts right away; first failure and recovery written to the diagnostics log
+
+---
+ src/SolarEdgeCloud.cpp | 25 +++++++++++++++++++++----
+ 1 file changed, 21 insertions(+), 4 deletions(-)
+
+diff --git a/src/SolarEdgeCloud.cpp b/src/SolarEdgeCloud.cpp
+index 0fae98e..54ead7b 100644
+--- a/src/SolarEdgeCloud.cpp
++++ b/src/SolarEdgeCloud.cpp
+@@ -1268,8 +1268,8 @@ void SolarEdgeCloudClass::taskEntry(void* arg)
+ void SolarEdgeCloudClass::taskLoop()
+ {
+     vTaskDelay(pdMS_TO_TICKS(60000)); // let network and NTP come up
+-    uint32_t last = 0, backoff = 0;
+-    bool first = true;
++    uint32_t last = 0, backoff = 0, failRow = 0;
++    bool first = true, wasDark = false;
+     for (;;) {
+         const SeCloudConfig c = getConfig();
+         if (_cfgChanged) {
+@@ -1281,6 +1281,12 @@ void SolarEdgeCloudClass::taskLoop()
+         const bool manual = _refresh;
+         // at night nothing changes: at most every 30 min (fewer requests to the portal)
+         const bool dark = SunPosition.isSunsetAvailable() && !SunPosition.isDayPeriod();
++        // sunrise: forget the night's failures and fetch right away
++        if (wasDark && !dark) {
++            backoff = 0;
++            last = millis() - c.interval * 60000UL;
++        }
++        wasDark = dark;
+         const uint32_t every = dark ? std::max<uint32_t>(c.interval, 30) : c.interval;
+         bool due = (first && !_crashPaused) || manual || (!first && millis() - last >= every * 60000UL + backoff);
+         if (_crashPaused && !manual) due = !_crashManual && millis() > 30 * 60000UL;
+@@ -1301,11 +1307,22 @@ void SolarEdgeCloudClass::taskLoop()
+             step(0); // finished without a crash
+             s_crashCount = 0;
+             if (ok) {
++                if (failRow) FusionDiag.event("chmura SolarEdge znowu działa (po " + String(failRow) + " nieudanych próbach)");
++                failRow = 0;
+                 backoff = 0;
+                 _everOk = true;
+             } else {
+-                // failed logins: wait longer, the portal blocks repeated attempts
+-                backoff = min<uint32_t>(backoff ? backoff * 2 : 5 * 60000UL, 6 * 3600000UL);
++                if (failRow++ == 0) {
++                    String err;
++                    {
++                        std::lock_guard<std::mutex> lock(_mutex);
++                        err = _error;
++                    }
++                    FusionDiag.event("chmura SolarEdge: " + (err.length() ? err : String("brak danych")));
++                }
++                // wait longer after failures; when it worked before (network or portal hiccup)
++                // at most 30 min, otherwise up to 6 h (the portal blocks repeated bad logins)
++                backoff = min<uint32_t>(backoff ? backoff * 2 : 5 * 60000UL, _everOk ? 30 * 60000UL : 6 * 3600000UL);
+             }
+         }
+         vTaskDelay(pdMS_TO_TICKS(2000));
+-- 
+2.43.0
+
