@@ -1,0 +1,126 @@
+From 8fc6bb583a3a6dae06803569daa178ca4cd9095e Mon Sep 17 00:00:00 2001
+From: Okty <okty@localhost>
+Date: Wed, 23 Dec 2026 17:49:45 +0100
+Subject: [PATCH] Back to the normal priority for the network tasks (since idle
+ priority the main loop could stand still for hours: no Hoymiles, no charts);
+ diagnostics: when the main loop stands still for 3 minutes, log the SolarEdge
+ cloud step and restart (settings kept)
+
+---
+ include/SolarEdgeCloud.h |  2 ++
+ src/EnergaMeter.cpp      |  2 +-
+ src/FusionDiag.cpp       | 11 +++++++++++
+ src/FusionPvOutput.cpp   |  2 +-
+ src/FusionUpdate.cpp     |  2 +-
+ src/SolarEdgeCloud.cpp   |  7 ++++++-
+ 6 files changed, 22 insertions(+), 4 deletions(-)
+
+diff --git a/include/SolarEdgeCloud.h b/include/SolarEdgeCloud.h
+index f463770..be5505d 100644
+--- a/include/SolarEdgeCloud.h
++++ b/include/SolarEdgeCloud.h
+@@ -61,6 +61,8 @@ public:
+     SeCloudConfig getConfig();
+     bool setConfig(const SeCloudConfig& c, bool keepPassword);
+     void requestRefresh() { _refresh = true; }
++    // name of the fetch step running now ("" when idle), for the diagnostics log
++    const char* currentStep();
+     void toJson(JsonVariant root);
+     // compact optimizer list for the dashboard (roof view), read-only data
+     void liveToJson(JsonObject o);
+diff --git a/src/EnergaMeter.cpp b/src/EnergaMeter.cpp
+index 3a7ce68..341b756 100644
+--- a/src/EnergaMeter.cpp
++++ b/src/EnergaMeter.cpp
+@@ -382,7 +382,7 @@ void EnergaMeterClass::init()
+ {
+     load();
+     _state = _cfg.enabled ? "oczekuje" : "wyłączone";
+-    if (xTaskCreatePinnedToCore(taskEntry, "energa", 10240, this, tskIDLE_PRIORITY, nullptr, 0) != pdPASS) ESP_LOGE(TAG, "task not started");
++    if (xTaskCreatePinnedToCore(taskEntry, "energa", 10240, this, 1, nullptr, 0) != pdPASS) ESP_LOGE(TAG, "task not started");
+ }
+ 
+ void EnergaMeterClass::taskEntry(void* arg) { static_cast<EnergaMeterClass*>(arg)->taskLoop(); }
+diff --git a/src/FusionDiag.cpp b/src/FusionDiag.cpp
+index 4ea2a39..3da6a2d 100644
+--- a/src/FusionDiag.cpp
++++ b/src/FusionDiag.cpp
+@@ -2,6 +2,7 @@
+ #include "FusionDiag.h"
+ #include "RestartHelper.h"
+ #include "FusionUpdate.h"
++#include "SolarEdgeCloud.h"
+ #include "defaults.h"
+ #include <LittleFS.h>
+ #include <WiFi.h>
+@@ -311,6 +312,16 @@ void FusionDiagClass::pingTask()
+                 _wantRestart = true;
+             }
+         }
++        // the main loop (Hoymiles, history, charts) stands still while the web server answers:
++        // log where the SolarEdge cloud fetch is and restart (settings kept)
++        const uint32_t loopAge = millis() - _lastLoopMs;
++        if (loopAge > 180000UL && millis() / 1000 > 600 && !FusionUpdate.busy()) {
++            const char* st = SolarEdgeCloud.currentStep();
++            event("główna pętla stała " + String(loopAge / 1000) + " s"
++                + (st[0] ? String(", chmura SolarEdge w kroku: ") + st : String(", chmura SolarEdge bezczynna"))
++                + " – samoczynny restart");
++            esp_restart();
++        }
+         // the main loop itself hangs: restart from here
+         if (_wantRestart.load()) {
+             for (int i = 0; i < 90 && !_restarting; i++) vTaskDelay(pdMS_TO_TICKS(1000));
+diff --git a/src/FusionPvOutput.cpp b/src/FusionPvOutput.cpp
+index ebe0ef8..1256b8c 100644
+--- a/src/FusionPvOutput.cpp
++++ b/src/FusionPvOutput.cpp
+@@ -126,7 +126,7 @@ void FusionPvOutputClass::loop()
+         // Tuya closes its TLS connection first (not enough memory for two)
+         if (_held && !FusionTuya.idle() && millis() - _pendingSince < 10000) return;
+         _pending = false;
+-        if (xTaskCreatePinnedToCore(taskEntry, "fusion_pvo", 6144, this, tskIDLE_PRIORITY, nullptr, 0) != pdPASS) {
++        if (xTaskCreatePinnedToCore(taskEntry, "fusion_pvo", 6144, this, 1, nullptr, 0) != pdPASS) {
+             if (_held) FusionTuya.hold(false);
+             _held = false;
+             _busy = false;
+diff --git a/src/FusionUpdate.cpp b/src/FusionUpdate.cpp
+index 773fc38..ec25696 100644
+--- a/src/FusionUpdate.cpp
++++ b/src/FusionUpdate.cpp
+@@ -202,7 +202,7 @@ void FusionUpdateClass::loop()
+     if (_startPending) {
+         if (!FusionTuya.idle() && millis() - _pendingSince < 10000) return;
+         _startPending = false;
+-        if (xTaskCreatePinnedToCore(taskEntry, "fusion_upd", 10240, this, tskIDLE_PRIORITY, nullptr, 0) != pdPASS) {
++        if (xTaskCreatePinnedToCore(taskEntry, "fusion_upd", 10240, this, 1, nullptr, 0) != pdPASS) {
+             FusionTuya.hold(false);
+             _busy = false;
+             setState(FuState::Error, "brak pamięci na zadanie");
+diff --git a/src/SolarEdgeCloud.cpp b/src/SolarEdgeCloud.cpp
+index 54ead7b..2f6038b 100644
+--- a/src/SolarEdgeCloud.cpp
++++ b/src/SolarEdgeCloud.cpp
+@@ -1094,6 +1094,11 @@ bool SolarEdgeCloudClass::fetchByInverter()
+     return true;
+ }
+ 
++const char* SolarEdgeCloudClass::currentStep()
++{
++    return s_step ? stepName(s_step) : "";
++}
++
+ float SolarEdgeCloudClass::dashboardWh(const String& start, const String& end, const char* unit)
+ {
+     String out;
+@@ -1255,7 +1260,7 @@ void SolarEdgeCloudClass::init()
+     s_crashMagic = CRASH_MAGIC;
+     s_step = 0;
+     // 16 kB: TLS handshake + JSON parsing in this task
+-    if (xTaskCreatePinnedToCore(taskEntry, "secloud", 16384, this, tskIDLE_PRIORITY, nullptr, 0) != pdPASS) {
++    if (xTaskCreatePinnedToCore(taskEntry, "secloud", 16384, this, 1, nullptr, 0) != pdPASS) {
+         ESP_LOGE(TAG, "task not started");
+     }
+ }
+-- 
+2.43.0
+
