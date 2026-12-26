@@ -1,0 +1,59 @@
+From 0583e3b5d761478abc63edf247dde95d9921bc27 Mon Sep 17 00:00:00 2001
+From: Okty <okty@localhost>
+Date: Sat, 26 Dec 2026 14:25:54 +0100
+Subject: [PATCH] SolarEdge cloud: fix a deadlock in the production step (0059
+ called getConfig(), which takes the same lock, while holding it; the cloud
+ task hung and the main loop waited on it); the chart gap is filled after the
+ lock is released
+
+---
+ src/SolarEdgeCloud.cpp | 16 +++++++++++++---
+ 1 file changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/src/SolarEdgeCloud.cpp b/src/SolarEdgeCloud.cpp
+index 99fb40e..8427bdd 100644
+--- a/src/SolarEdgeCloud.cpp
++++ b/src/SolarEdgeCloud.cpp
+@@ -1139,6 +1139,12 @@ bool SolarEdgeCloudClass::fetchProduction()
+         setError("Produkcja: brak danych z portalu");
+         return false;
+     }
++    // read before taking the lock: getConfig() locks _mutex itself (calling it under the lock
++    // deadlocked this task and with it the main loop, which waits for the same lock)
++    const uint32_t interval = getConfig().interval;
++    float fillW = NAN;
++    time_t fillFrom = 0, fillTo = 0;
++    {
+     std::lock_guard<std::mutex> lock(_mutex);
+     _data.todayWh = d;
+     _data.todayDate = today;
+@@ -1162,12 +1168,14 @@ bool SolarEdgeCloudClass::fetchProduction()
+             _prodChangeT = now;
+         } else if (d > _prodPrevWh + 0.5f) {
+             const double real = difftime(now, _prodPrevT);
+-            const bool gap = _prodLastFetchT && difftime(now, _prodLastFetchT) > (2.0 * getConfig().interval + 5) * 60;
++            const bool gap = _prodLastFetchT && difftime(now, _prodLastFetchT) > (2.0 * interval + 5) * 60;
+             if (gap && real > 0 && real < 12 * 3600) {
+                 // fetches were missed (error, pause, restart): the energy came over the whole gap;
+-                // the chart gets the average power for the slots of the gap
++                // the chart gets the average power for the slots of the gap (after the lock is released)
+                 const float w = (d - _prodPrevWh) * 3600.0 / real;
+-                PowerLog.fillSe(_prodPrevT, now, w);
++                fillW = w;
++                fillFrom = _prodPrevT;
++                fillTo = now;
+                 _prodPowerW = w;
+             } else {
+                 // after a flat period (morning start, clouds) the new energy was produced within the
+@@ -1183,6 +1191,8 @@ bool SolarEdgeCloudClass::fetchProduction()
+         }
+         _prodLastFetchT = now;
+     }
++    }
++    if (!isnan(fillW)) PowerLog.fillSe(fillFrom, fillTo, fillW);
+     return true;
+ }
+ 
+-- 
+2.43.0
+
